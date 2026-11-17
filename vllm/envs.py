@@ -210,6 +210,7 @@ if TYPE_CHECKING:
     VLLM_SM70_DSV4_SPARSE_MLA_SPLITK_C128: bool = False
     VLLM_SM70_DSV4_SPARSE_MLA_QK_DSPLIT: bool = False
     VLLM_SM70_FP8_MOE_DEQUANT_FALLBACK: bool = False
+    VLLM_SM70_SPARSE_EP_FUSED_LAYOUT: bool = False
     VLLM_SM70_FP8_MOE_BATCHED_GEMM: bool = True
     VLLM_SM70_FP8_MOE_BATCHED_W13_PER_EXPERT_DISPATCH: bool = False
     VLLM_SM70_FP8_MOE_BATCHED_W2_PER_EXPERT_DISPATCH: bool = False
@@ -1856,6 +1857,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # route without requiring a manual env override.
     "VLLM_SM70_FP8_MOE_DEQUANT_FALLBACK": lambda: bool(
         int(os.getenv("VLLM_SM70_FP8_MOE_DEQUANT_FALLBACK", "0"))
+    ),
+    # Use the single kernel routing layout of the SM70 sparse expert parallel
+    # backend instead of the reference layout that is built from about fifty
+    # small operators. The two layouts are identical, the fused one only
+    # removes the kernel launch overhead of the layout computation.
+    "VLLM_SM70_SPARSE_EP_FUSED_LAYOUT": lambda: bool(
+        int(os.getenv("VLLM_SM70_SPARSE_EP_FUSED_LAYOUT", "0"))
     ),
     # Default SM70 native FP8 MoE throughput lane. The per-expert dense-stage
     # route remains available by setting this to 0 for diagnostics.

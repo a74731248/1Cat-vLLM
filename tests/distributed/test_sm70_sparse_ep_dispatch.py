@@ -657,6 +657,89 @@ def _fallback_worker(rank, world_size):
     torch.distributed.barrier()
 
 
+def _fused_layout_worker(rank, world_size):
+    """Check that the fused layout is identical to the reference layout."""
+    # The environment is read once when the manager is created, the cache of
+    # the environment variables has to be dropped to see the new value.
+    os.environ["VLLM_SM70_SPARSE_EP_FUSED_LAYOUT"] = "1"
+    import vllm.envs as envs
+
+    envs.disable_envs_cache()
+
+    manager = _get_manager()
+    assert manager.supports_sparse_dispatch, manager.unsupported_reason
+    assert manager._use_fused_layout, "the fused layout is not enabled"
+
+    device = torch.device(f"cuda:{rank}")
+    hidden_size = 64
+    num_experts = world_size * 4
+
+    scenarios = [
+        # (num_tokens, top_k)
+        (8, 2),
+        (16, 8),
+        (3, 4),
+        (0, 4),
+        (1, 1),
+    ]
+
+    for scenario_index, (num_tokens, top_k) in enumerate(scenarios):
+        hidden, topk_weights, topk_ids = _make_local_batch(
+            num_tokens,
+            hidden_size,
+            num_experts,
+            top_k,
+            device,
+            seed=2000 * scenario_index + rank,
+        )
+        expert_owner = manager.get_expert_owner_map(
+            num_global_experts=num_experts,
+            placement_strategy="linear",
+        )
+
+        reference = manager._build_layout(topk_ids, expert_owner, num_tokens)
+        fused = manager._build_layout_fused(topk_ids, expert_owner, num_tokens)
+
+        assert fused.num_local_tokens == reference.num_local_tokens
+        assert fused.num_pairs == reference.num_pairs
+        assert fused.num_recv_pairs == reference.num_recv_pairs
+        assert fused.num_local_pairs == reference.num_local_pairs
+        assert fused.send_counts == reference.send_counts
+        assert fused.recv_counts == reference.recv_counts
+        assert fused.send_offsets == reference.send_offsets
+        assert fused.recv_offsets == reference.recv_offsets
+        torch.testing.assert_close(
+            fused.pair_token,
+            reference.pair_token,
+            rtol=0,
+            atol=0,
+            msg=lambda m, i=scenario_index: f"scenario {i}: pair token differs: {m}",
+        )
+        torch.testing.assert_close(
+            fused.local_token,
+            reference.local_token,
+            rtol=0,
+            atol=0,
+            msg=lambda m, i=scenario_index: f"scenario {i}: local token differs: {m}",
+        )
+
+        # The round that runs on the fused layout gives the same result as
+        # the allgather_reducescatter reference.
+        output, _ = _run_sparse_round(
+            manager, hidden, topk_weights, topk_ids, expert_owner
+        )
+        expected = _reference_output(hidden, topk_weights, topk_ids)
+        torch.testing.assert_close(
+            output.to(torch.float32),
+            expected.to(torch.float32),
+            rtol=2e-2,
+            atol=2e-2,
+            msg=lambda m, i=scenario_index: f"scenario {i}: {m}",
+        )
+
+    torch.distributed.barrier()
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -727,3 +810,12 @@ def test_sparse_prepare_finalize_matches_agrs(world_size):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"Need >= {world_size} GPUs")
     _spawn_workers(_prepare_finalize_worker, world_size)
+
+
+@requires_multi_gpu
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_sparse_dispatch_fused_layout(world_size):
+    """The fused layout gives the same routing as the reference layout."""
+    if torch.cuda.device_count() < world_size:
+        pytest.skip(f"Need >= {world_size} GPUs")
+    _spawn_workers(_fused_layout_worker, world_size)

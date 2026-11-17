@@ -487,22 +487,29 @@ def fixed_capacity_combine(
 # ---------------------------------------------------------------------------
 
 
-def instrument_sparse_manager(manager: Any, timer: StageTimer) -> None:
+def instrument_sparse_manager(manager: Any, timers: list[StageTimer]) -> None:
     """Wrap the internals of the sparse manager with stage timers.
 
     The wrappers only measure the time, they do not change the behaviour of
-    the backend.
+    the backend. The same wrapper feeds several timers, so that the
+    reference layout and the fused layout can be measured with one
+    instrumented manager.
     """
-    manager._build_layout = timer.wrap("sparse::build_layout", manager._build_layout)
-    manager._pack_meta = timer.wrap("sparse::pack_meta", manager._pack_meta)
-    manager._unpack_meta = timer.wrap("sparse::unpack_meta", manager._unpack_meta)
+
+    def wrap(name: str, function: Callable[..., Any]) -> Callable[..., Any]:
+        for timer in timers:
+            function = timer.wrap(name, function)
+        return function
+
+    manager._build_layout = wrap("sparse::build_layout", manager._build_layout)
+    manager._build_layout_fused = wrap(
+        "sparse::build_layout_fused", manager._build_layout_fused
+    )
+    manager._pack_meta = wrap("sparse::pack_meta", manager._pack_meta)
+    manager._unpack_meta = wrap("sparse::unpack_meta", manager._unpack_meta)
     pynccl_comm = manager.pynccl_comm
-    pynccl_comm.all_gather = timer.wrap(
-        "sparse::count_allgather", pynccl_comm.all_gather
-    )
-    pynccl_comm.batch_isend_irecv = timer.wrap(
-        "sparse::p2p", pynccl_comm.batch_isend_irecv
-    )
+    pynccl_comm.all_gather = wrap("sparse::count_allgather", pynccl_comm.all_gather)
+    pynccl_comm.batch_isend_irecv = wrap("sparse::p2p", pynccl_comm.batch_isend_irecv)
 
 
 def instrument_agrs(communicator: Any, timer: StageTimer) -> None:
@@ -514,7 +521,7 @@ def instrument_agrs(communicator: Any, timer: StageTimer) -> None:
 
 
 @contextlib.contextmanager
-def instrument_d2h(timer: StageTimer):
+def instrument_d2h(timers: list[StageTimer]):
     """Measure the device to host copies of the sparse path.
 
     The sparse dispatch copies the exchanged peer counts to the host to
@@ -529,8 +536,11 @@ def instrument_d2h(timer: StageTimer):
             return original_cpu(self, *args, **kwargs)
         finally:
             elapsed = (time.perf_counter_ns() - start) / 1000.0
-            timer.stages["sparse::d2h"] = timer.stages.get("sparse::d2h", 0.0) + elapsed
-            timer.counts["sparse::d2h"] = timer.counts.get("sparse::d2h", 0) + 1
+            for timer in timers:
+                timer.stages["sparse::d2h"] = (
+                    timer.stages.get("sparse::d2h", 0.0) + elapsed
+                )
+                timer.counts["sparse::d2h"] = timer.counts.get("sparse::d2h", 0) + 1
 
     torch.Tensor.cpu = cpu
     try:
@@ -600,8 +610,9 @@ def run_case(
     sizes = tuple([local_tokens] * world_size)
     agrs_timer = StageTimer()
     sparse_timer = StageTimer()
+    fused_timer = StageTimer()
     instrument_agrs(communicator, agrs_timer)
-    instrument_sparse_manager(sparse_manager, sparse_timer)
+    instrument_sparse_manager(sparse_manager, [sparse_timer, fused_timer])
 
     # ------------------------------------------------------------------
     # E1: latency of the two backends
@@ -665,7 +676,7 @@ def run_case(
         sparse_dispatch()
         sparse_combine()
 
-    with instrument_d2h(sparse_timer):
+    with instrument_d2h([sparse_timer]):
         result["sparse"] = {
             "dispatch": measure_call(
                 sparse_dispatch, args.warmup, args.trials, timer=sparse_timer
@@ -676,6 +687,42 @@ def run_case(
             "pipelined_round": measure_pipelined(
                 sparse_round, args.warmup, args.trials
             ),
+        }
+
+    # ------------------------------------------------------------------
+    # The same backend with the fused routing layout
+    # ------------------------------------------------------------------
+    sparse_manager._use_fused_layout = True
+    fused_result = sparse_manager.dispatch_sparse(
+        hidden, topk_weights, topk_ids, expert_owner
+    )
+    fused_partial = expert_partial(
+        fused_result.hidden_states,
+        fused_result.topk_weights,
+        fused_result.topk_ids,
+        expert_owner,
+        rank,
+    )
+
+    def fused_dispatch() -> None:
+        sparse_manager.dispatch_sparse(hidden, topk_weights, topk_ids, expert_owner)
+
+    def fused_combine() -> None:
+        sparse_manager.combine_sparse(fused_result, fused_partial)
+
+    def fused_round() -> None:
+        fused_dispatch()
+        fused_combine()
+
+    with instrument_d2h([fused_timer]):
+        result["sparse_fused"] = {
+            "dispatch": measure_call(
+                fused_dispatch, args.warmup, args.trials, timer=fused_timer
+            ),
+            "combine": measure_call(
+                fused_combine, args.warmup, args.trials, timer=fused_timer
+            ),
+            "pipelined_round": measure_pipelined(fused_round, args.warmup, args.trials),
         }
 
     result["launch_overhead"] = measure_launch_overhead(device)
@@ -743,10 +790,17 @@ def run_case(
     # ------------------------------------------------------------------
     # Kernel level profile of both backends
     # ------------------------------------------------------------------
+    sparse_manager._use_fused_layout = False
     result["sparse_profile"] = {
         "dispatch": run_profiler(sparse_dispatch, args.profile_iters),
         "combine": run_profiler(sparse_combine, args.profile_iters),
     }
+    sparse_manager._use_fused_layout = True
+    result["sparse_fused_profile"] = {
+        "dispatch": run_profiler(fused_dispatch, args.profile_iters),
+        "combine": run_profiler(fused_combine, args.profile_iters),
+    }
+    sparse_manager._use_fused_layout = False
     with make_forward_context(rank, sizes):
         dp_metadata = get_forward_context().dp_metadata
         assert dp_metadata is not None
@@ -867,6 +921,8 @@ def aggregate(
         agrs_combine = worst(["agrs", "combine", "round", "p50_us"])
         sparse_dispatch = worst(["sparse", "dispatch", "round", "p50_us"])
         sparse_combine = worst(["sparse", "combine", "round", "p50_us"])
+        fused_dispatch = worst(["sparse_fused", "dispatch", "round", "p50_us"])
+        fused_combine = worst(["sparse_fused", "combine", "round", "p50_us"])
         fixed_dispatch = worst(["fixed_capacity", "dispatch", "round", "p50_us"])
         fixed_combine = worst(["fixed_capacity", "combine", "round", "p50_us"])
 
@@ -892,6 +948,9 @@ def aggregate(
                     "sparse_dispatch": sparse_dispatch,
                     "sparse_combine": sparse_combine,
                     "sparse_total": sparse_dispatch + sparse_combine,
+                    "fused_dispatch": fused_dispatch,
+                    "fused_combine": fused_combine,
+                    "fused_total": fused_dispatch + fused_combine,
                     "fixed_dispatch": fixed_dispatch,
                     "fixed_combine": fixed_combine,
                     "fixed_total": fixed_dispatch + fixed_combine,
@@ -900,6 +959,9 @@ def aggregate(
                     ),
                     "sparse_pipelined": worst(
                         ["sparse", "pipelined_round", "per_round_us"]
+                    ),
+                    "fused_pipelined": worst(
+                        ["sparse_fused", "pipelined_round", "per_round_us"]
                     ),
                     "fixed_pipelined": worst(
                         ["fixed_capacity", "pipelined_round", "per_round_us"]
@@ -910,6 +972,12 @@ def aggregate(
                     "agrs_combine": worst(["agrs", "combine", "host", "p50_us"]),
                     "sparse_dispatch": worst(["sparse", "dispatch", "host", "p50_us"]),
                     "sparse_combine": worst(["sparse", "combine", "host", "p50_us"]),
+                    "fused_dispatch": worst(
+                        ["sparse_fused", "dispatch", "host", "p50_us"]
+                    ),
+                    "fused_combine": worst(
+                        ["sparse_fused", "combine", "host", "p50_us"]
+                    ),
                 },
                 "device_us": {
                     "agrs": worst(["agrs_profile", "dispatch", "device_us_per_iter"])
@@ -918,6 +986,10 @@ def aggregate(
                         ["sparse_profile", "dispatch", "device_us_per_iter"]
                     )
                     + worst(["sparse_profile", "combine", "device_us_per_iter"]),
+                    "fused": worst(
+                        ["sparse_fused_profile", "dispatch", "device_us_per_iter"]
+                    )
+                    + worst(["sparse_fused_profile", "combine", "device_us_per_iter"]),
                 },
                 "kernel_count": {
                     "agrs": worst(["agrs_profile", "dispatch", "kernel_count_per_iter"])
@@ -926,6 +998,12 @@ def aggregate(
                         ["sparse_profile", "dispatch", "kernel_count_per_iter"]
                     )
                     + worst(["sparse_profile", "combine", "kernel_count_per_iter"]),
+                    "fused": worst(
+                        ["sparse_fused_profile", "dispatch", "kernel_count_per_iter"]
+                    )
+                    + worst(
+                        ["sparse_fused_profile", "combine", "kernel_count_per_iter"]
+                    ),
                 },
                 "nccl_kernel_count": {
                     "agrs": worst(["agrs_profile", "dispatch", "nccl_count_per_iter"])
@@ -934,6 +1012,10 @@ def aggregate(
                         ["sparse_profile", "dispatch", "nccl_count_per_iter"]
                     )
                     + worst(["sparse_profile", "combine", "nccl_count_per_iter"]),
+                    "fused": worst(
+                        ["sparse_fused_profile", "dispatch", "nccl_count_per_iter"]
+                    )
+                    + worst(["sparse_fused_profile", "combine", "nccl_count_per_iter"]),
                 },
                 "bytes": {
                     "agrs": agrs_bytes,
@@ -946,6 +1028,9 @@ def aggregate(
                     "sparse_effective_gbps": sparse_bytes
                     / 1000.0
                     / max(sparse_dispatch + sparse_combine, 1e-9),
+                    "fused_effective_gbps": sparse_bytes
+                    / 1000.0
+                    / max(fused_dispatch + fused_combine, 1e-9),
                 },
                 "ranks": rank_results,
             }
@@ -984,21 +1069,25 @@ def print_summary(output: dict[str, Any]) -> None:
         print(
             f"  latency (max rank, p50 round)   AgRs {latency['agrs_total']:8.1f} us"
             f" | sparse {latency['sparse_total']:8.1f} us"
+            f" | fused {latency['fused_total']:8.1f} us"
             f" | fixed {latency['fixed_total']:8.1f} us"
         )
         print(
             f"  pipelined round (steady state)    AgRs "
             f"{latency['agrs_pipelined']:8.1f} us"
             f" | sparse {latency['sparse_pipelined']:8.1f} us"
+            f" | fused {latency['fused_pipelined']:8.1f} us"
             f" | fixed {latency['fixed_pipelined']:8.1f} us"
         )
         print(
             f"  device busy per round            AgRs {device['agrs']:8.1f} us"
             f" | sparse {device['sparse']:8.1f} us"
+            f" | fused {device['fused']:8.1f} us"
         )
         print(
             f"  kernel launches per round        AgRs {kernels['agrs']:8.1f}"
             f" | sparse {kernels['sparse']:8.1f}"
+            f" | fused {kernels['fused']:8.1f}"
             f" | nccl AgRs {nccl['agrs']:5.1f} | nccl sparse {nccl['sparse']:5.1f}"
         )
         print(
@@ -1016,6 +1105,13 @@ def print_summary(output: dict[str, Any]) -> None:
                 for name, stats in stages.items()
             )
             print(f"  rank {rank_result['rank']} sparse stages: {stage_text}")
+            fused_stages = rank_result["sparse_fused"]["dispatch"].get("stages", {})
+            if fused_stages:
+                fused_stage_text = ", ".join(
+                    f"{name.replace('sparse::', '')}={stats['cpu_us_per_call']:.1f}us"
+                    for name, stats in fused_stages.items()
+                )
+                print(f"  rank {rank_result['rank']} fused stages: {fused_stage_text}")
             break
 
 

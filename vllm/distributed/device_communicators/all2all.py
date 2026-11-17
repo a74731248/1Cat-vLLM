@@ -275,6 +275,7 @@ class Sm70SparseTokenAll2AllManager(All2AllManagerBase):
         self.pynccl_comm = pynccl_comm
         self.metrics = Sm70SparseEpMetrics()
         self._expert_owner_maps: dict[tuple[int, str], torch.Tensor] = {}
+        self._use_fused_layout = envs.VLLM_SM70_SPARSE_EP_FUSED_LAYOUT
         self._sparse_enabled = False
         self._unsupported_reason = "capability check did not run"
         self._check_capabilities()
@@ -432,11 +433,18 @@ class Sm70SparseTokenAll2AllManager(All2AllManagerBase):
         top_k = topk_ids.shape[1]
         world_size = self.world_size
 
-        layout = self._build_layout(
-            topk_ids=topk_ids,
-            expert_owner=expert_owner,
-            num_tokens=num_tokens,
-        )
+        if self._use_fused_layout:
+            layout = self._build_layout_fused(
+                topk_ids=topk_ids,
+                expert_owner=expert_owner,
+                num_tokens=num_tokens,
+            )
+        else:
+            layout = self._build_layout(
+                topk_ids=topk_ids,
+                expert_owner=expert_owner,
+                num_tokens=num_tokens,
+            )
 
         pair_token = layout.pair_token
         send_hidden = hidden_states.index_select(0, pair_token.to(torch.int64))
@@ -704,6 +712,88 @@ class Sm70SparseTokenAll2AllManager(All2AllManagerBase):
             num_local_pairs=num_local_pairs,
             pair_token=pair_token[:num_pairs].contiguous(),
             local_token=local_token[:num_local_pairs].contiguous(),
+            send_counts=send_counts,
+            recv_counts=recv_counts,
+            send_offsets=send_offsets,
+            recv_offsets=recv_offsets,
+        )
+
+    def _build_layout_fused(
+        self,
+        topk_ids: torch.Tensor,
+        expert_owner: torch.Tensor,
+        num_tokens: int,
+    ) -> Sm70SparseEpLayout:
+        """Compute the routing layout with a single kernel.
+
+        The reference layout sorts every route and compacts the result with
+        a chain of small operators, which costs about fifty kernel launches
+        per dispatch round. On a V100 host the CPU time of those launches
+        is larger than the collective that follows them.
+
+        The fused layout computes the same result with one kernel: every
+        program of the kernel owns one destination rank and collects the
+        tokens that route to it. The rows of the result are concatenated in
+        peer order, which gives the same pair list as the reference layout.
+        """
+        world_size = self.world_size
+        my_rank = self.rank
+        device = topk_ids.device
+
+        # The import is local because the layout kernel lives next to the
+        # MoE layers, which import the distributed package themselves.
+        from vllm.model_executor.layers.fused_moe.sm70_sparse_ep_layout import (
+            fused_sparse_ep_layout,
+        )
+
+        # One buffer holds the counts that are exchanged and the number of
+        # local pairs, so that a single device to host copy is enough.
+        counts_buf = torch.empty(
+            world_size * (world_size + 1) + 1, dtype=torch.int32, device=device
+        )
+        pair_token, counts_buf = fused_sparse_ep_layout(
+            topk_ids,
+            expert_owner,
+            my_rank,
+            world_size,
+            counts_buf,
+        )
+
+        # Exchange the per-peer counts. Every rank publishes the counts of
+        # all peers, so a single all-gather is enough. The count of the own
+        # rank is zero, the local pairs are counted in the last entry.
+        counts = counts_buf[world_size : world_size + world_size * world_size].view(
+            world_size, world_size
+        )
+        self.pynccl_comm.all_gather(counts, counts_buf[:world_size])
+
+        # Single host synchronization: the peer counts and the number of
+        # local pairs are needed to size the send/recv buffers.
+        host_info = counts_buf[world_size:].cpu()
+
+        num_local_pairs = int(host_info[world_size * world_size])
+        # The counts are read as a flat list, the row of the own rank holds
+        # the pairs that are sent and the column of the own rank holds the
+        # pairs that are received.
+        counts_flat = host_info[: world_size * world_size].tolist()
+        send_counts = counts_flat[my_rank * world_size : (my_rank + 1) * world_size]
+        recv_counts = counts_flat[my_rank::world_size]
+
+        send_offsets = _prefix_sums(send_counts)
+        recv_offsets = _prefix_sums(recv_counts)
+
+        # Every row of the layout holds the tokens of one peer rank, the
+        # rows are concatenated in peer order to get the dense pair list.
+        blocks = [pair_token[peer, : send_counts[peer]] for peer in range(world_size)]
+        pair_token_dense = torch.cat(blocks)
+
+        return Sm70SparseEpLayout(
+            num_local_tokens=num_tokens,
+            num_pairs=send_offsets[-1],
+            num_recv_pairs=recv_offsets[-1],
+            num_local_pairs=num_local_pairs,
+            pair_token=pair_token_dense,
+            local_token=pair_token[my_rank, :num_local_pairs],
             send_counts=send_counts,
             recv_counts=recv_counts,
             send_offsets=send_offsets,
