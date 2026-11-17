@@ -195,6 +195,25 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 self.all2all_manager = AgRsAll2AllManager(
                     self.cpu_group, tcp_store_group
                 )
+            elif self.all2all_backend == "sm70_sparse_ep":
+                from .all2all import AgRsAll2AllManager, Sm70SparseTokenAll2AllManager
+
+                sparse_manager = Sm70SparseTokenAll2AllManager(
+                    self.cpu_group,
+                    tcp_store_group,
+                    pynccl_comm=self.pynccl_comm,
+                )
+                if sparse_manager.supports_sparse_dispatch:
+                    self.all2all_manager = sparse_manager
+                else:
+                    logger.warning(
+                        "Falling back to the allgather_reducescatter all2all "
+                        "backend: %s",
+                        sparse_manager.unsupported_reason,
+                    )
+                    self.all2all_manager = AgRsAll2AllManager(
+                        self.cpu_group, tcp_store_group
+                    )
             elif self.all2all_backend == "deepep_high_throughput":
                 from .all2all import DeepEPHTAll2AllManager
 

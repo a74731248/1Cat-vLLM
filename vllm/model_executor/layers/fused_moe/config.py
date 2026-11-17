@@ -1091,6 +1091,10 @@ class FusedMoEParallelConfig:
         )
 
     @property
+    def use_sm70_sparse_ep_kernels(self):
+        return self.use_all2all_kernels and self.all2all_backend == "sm70_sparse_ep"
+
+    @property
     def use_mori_kernels(self):
         return self.use_all2all_kernels and self.all2all_backend in (
             "mori_high_throughput",
@@ -1391,6 +1395,10 @@ class FusedMoEConfig:
     @property
     def use_ag_rs_all2all_kernels(self):
         return self.moe_parallel_config.use_ag_rs_all2all_kernels
+
+    @property
+    def use_sm70_sparse_ep_kernels(self):
+        return self.moe_parallel_config.use_sm70_sparse_ep_kernels
 
     @property
     def use_nixl_ep_kernels(self):

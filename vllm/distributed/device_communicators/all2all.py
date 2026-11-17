@@ -6,11 +6,13 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
+from torch.distributed import P2POp
 
 import vllm.envs as envs
 from vllm.distributed import get_dp_group, get_ep_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     has_flashinfer_nvlink_one_sided,
     has_flashinfer_nvlink_two_sided,
@@ -138,6 +140,687 @@ class AgRsAll2AllManager(All2AllManagerBase):
 
     def destroy(self):
         pass
+
+
+# ---------------------------------------------------------------------------
+# SM70 (V100) sparse expert parallel token dispatch/combine
+# ---------------------------------------------------------------------------
+
+# The sparse backend is an experimental V100-only backend. It is deliberately
+# restricted to a small set of topologies so that an unsupported setup can be
+# rejected at startup and fall back to allgather_reducescatter instead of
+# failing in the middle of a forward pass.
+_SM70_SPARSE_EP_WORLD_SIZES = (2, 4, 8)
+_SM70_SPARSE_EP_COMPUTE_CAPABILITY = (7, 0)
+
+
+@dataclass
+class Sm70SparseEpMetrics:
+    """Cumulative traffic counters of the SM70 sparse EP backend.
+
+    The byte counters describe the logical payload that crosses the NVLink,
+    i.e. they exclude NCCL protocol headers and any in-transit relaying.
+    The ``*_sent`` and the ``*_received`` counters describe the same
+    transfers from the two ends, so the total traffic of the system is the
+    sum of the ``*_sent`` counters over all ranks (or, equivalently, the sum
+    of the ``*_received`` counters).
+    """
+
+    dispatch_calls: int = 0
+    dispatch_bytes_sent: int = 0
+    dispatch_bytes_received: int = 0
+    combine_bytes_sent: int = 0
+    combine_bytes_received: int = 0
+    count_exchange_bytes: int = 0
+    dispatched_pairs: int = 0
+    local_pairs: int = 0
+    local_routes: int = 0
+
+    def reset(self) -> None:
+        self.dispatch_calls = 0
+        self.dispatch_bytes_sent = 0
+        self.dispatch_bytes_received = 0
+        self.combine_bytes_sent = 0
+        self.combine_bytes_received = 0
+        self.count_exchange_bytes = 0
+        self.dispatched_pairs = 0
+        self.local_pairs = 0
+        self.local_routes = 0
+
+
+@dataclass
+class Sm70SparseEpLayout:
+    """Routing layout of a single sparse dispatch round.
+
+    A "pair" is a (token, destination rank) tuple. The hidden state of a token
+    is sent once to every peer rank that owns at least one of its top-k
+    experts. The experts that are owned by the local rank are computed
+    locally, those pairs never cross the interconnect.
+
+    Attributes:
+        num_local_tokens: Number of tokens owned by the local rank.
+        num_pairs: Number of (token, peer rank) pairs sent by the local rank.
+        num_recv_pairs: Number of pairs received from the peer ranks.
+        num_local_pairs: Number of (token, local rank) pairs that stay local.
+        pair_token: int32 tensor of shape ``[num_pairs]`` holding the local
+            token index of every dispatched pair, sorted by
+            ``(destination rank, token index)``.
+        local_token: int32 tensor of shape ``[num_local_pairs]`` holding the
+            local token index of every locally computed pair.
+        send_counts: Number of pairs sent to every peer rank.
+        recv_counts: Number of pairs received from every peer rank.
+        send_offsets: Prefix sums of ``send_counts`` (``len == world_size + 1``).
+        recv_offsets: Prefix sums of ``recv_counts`` (``len == world_size + 1``).
+    """
+
+    num_local_tokens: int
+    num_pairs: int
+    num_recv_pairs: int
+    num_local_pairs: int
+    pair_token: torch.Tensor
+    local_token: torch.Tensor
+    send_counts: list[int]
+    recv_counts: list[int]
+    send_offsets: list[int]
+    recv_offsets: list[int]
+
+
+@dataclass
+class Sm70SparseEpDispatchResult:
+    """Result of a sparse dispatch round.
+
+    The dispatched tensors are laid out as ``[num_recv_pairs + num_local_pairs,
+    ...]``: the first rows are the pairs that were received from the peer
+    ranks, the last rows are the pairs that are computed locally.
+    ``topk_ids`` keeps the *global* expert ids so that the local MoE kernels
+    drop the experts that they do not own exactly like they do in the
+    allgather_reducescatter path.
+    """
+
+    hidden_states: torch.Tensor
+    topk_weights: torch.Tensor
+    topk_ids: torch.Tensor
+    layout: Sm70SparseEpLayout
+    src_token_index: torch.Tensor
+    local_token_index: torch.Tensor
+
+
+class Sm70SparseTokenAll2AllManager(All2AllManagerBase):
+    """Sparse token dispatch/combine backend for SM70 expert parallelism.
+
+    The allgather_reducescatter backend copies every token to every rank.
+    This backend only sends a token to the ranks that own one of its top-k
+    experts, which removes most of the redundant traffic on small batches.
+
+    The dispatch is implemented with plain NCCL send/recv:
+
+    1. the destination rank of every (token, top-k slot) route is computed
+       from the global expert ids;
+    2. the routes are grouped per peer, so every peer owns a contiguous block;
+    3. the per-peer pair counts are exchanged with a single small all-gather;
+    4. the hidden states and the routing metadata are exchanged with one
+       grouped NCCL send/recv;
+    5. the local experts run unchanged on the received rows;
+    6. the per-token partial outputs are returned to the source rank, which
+       accumulates them with a scatter-add.
+
+    Unsupported topologies (wrong compute capability, multi-node expert
+    parallel groups, missing P2P support, ...) are rejected when the manager
+    is created, and the caller falls back to allgather_reducescatter.
+    """
+
+    def __init__(self, cpu_group, tcp_store_group=None, *, pynccl_comm=None):
+        super().__init__(cpu_group, tcp_store_group)
+
+        self.pynccl_comm = pynccl_comm
+        self.metrics = Sm70SparseEpMetrics()
+        self._expert_owner_maps: dict[tuple[int, str], torch.Tensor] = {}
+        self._sparse_enabled = False
+        self._unsupported_reason = "capability check did not run"
+        self._check_capabilities()
+
+    # ------------------------------------------------------------------
+    # Capability gating
+    # ------------------------------------------------------------------
+    @property
+    def supports_sparse_dispatch(self) -> bool:
+        """Whether the sparse dispatch/combine path can be used."""
+        return self._sparse_enabled
+
+    @property
+    def unsupported_reason(self) -> str:
+        """Why the sparse backend is unavailable (empty when it is enabled)."""
+        return self._unsupported_reason
+
+    def _check_capabilities(self) -> None:
+        reason: str | None = None
+        if not current_platform.is_cuda():
+            reason = "the sparse EP backend requires a CUDA platform"
+        elif self.pynccl_comm is None or self.pynccl_comm.disabled:
+            reason = "the NCCL communicator is not available"
+        elif self.world_size not in _SM70_SPARSE_EP_WORLD_SIZES:
+            reason = (
+                f"expert parallel world size {self.world_size} is outside the "
+                f"supported set {list(_SM70_SPARSE_EP_WORLD_SIZES)}"
+            )
+        else:
+            reason = self._check_topology()
+
+        if reason is None:
+            self._sparse_enabled = True
+            self._unsupported_reason = ""
+            logger.info(
+                "SM70 sparse EP backend is enabled (world_size=%d, device=%s).",
+                self.world_size,
+                self.pynccl_comm.device,
+            )
+        else:
+            self._sparse_enabled = False
+            self._unsupported_reason = reason
+            logger.warning(
+                "SM70 sparse EP backend is unavailable (%s). "
+                "Falling back to allgather_reducescatter.",
+                reason,
+            )
+
+    def _check_topology(self) -> str | None:
+        """Return why this rank cannot use the sparse dispatch.
+
+        Only the checks that are local to the worker are done here. The
+        topology of the GPUs is checked with NVML in the process that builds
+        the configuration, because a concurrent NVML query in every worker
+        corrupts the peer mappings of the driver and makes the CUDA kernels
+        that run afterwards fail with an illegal memory access.
+        """
+        device = self.pynccl_comm.device
+        capability = torch.cuda.get_device_capability(device)
+        if capability != _SM70_SPARSE_EP_COMPUTE_CAPABILITY:
+            return (
+                f"compute capability {capability[0]}.{capability[1]} is not "
+                f"{_SM70_SPARSE_EP_COMPUTE_CAPABILITY[0]}."
+                f"{_SM70_SPARSE_EP_COMPUTE_CAPABILITY[1]}"
+            )
+
+        device_count = torch.cuda.device_count()
+        if device_count < self.world_size:
+            return (
+                f"the expert parallel group spans {self.world_size} ranks but "
+                f"only {device_count} GPUs are visible, multi-node expert "
+                f"parallelism is not supported"
+            )
+
+        ranks = list(dist.get_process_group_ranks(self.cpu_group))
+        expected = list(range(ranks[0], ranks[0] + self.world_size))
+        if ranks != expected:
+            return f"the expert parallel group is not node local (global ranks {ranks})"
+
+        return None
+
+    # ------------------------------------------------------------------
+    # Expert ownership
+    # ------------------------------------------------------------------
+    def get_expert_owner_map(
+        self,
+        num_global_experts: int,
+        placement_strategy: str = "linear",
+    ) -> torch.Tensor:
+        """Return the global expert id -> owning rank map.
+
+        The map is derived from the expert placement strategy, exactly like
+        :func:`determine_expert_map` derives the per-rank expert map, so that
+        the sparse backend and the local MoE kernels always agree on which
+        rank owns which expert.
+        """
+        key = (num_global_experts, placement_strategy)
+        cached = self._expert_owner_maps.get(key)
+        if cached is not None:
+            return cached
+
+        if placement_strategy == "round_robin":
+            owner = (
+                torch.arange(num_global_experts, dtype=torch.int32) % self.world_size
+            )
+        else:
+            owner = torch.zeros(num_global_experts, dtype=torch.int32)
+            base = num_global_experts // self.world_size
+            remainder = num_global_experts % self.world_size
+            for rank in range(self.world_size):
+                local_num_experts = base + (1 if rank < remainder else 0)
+                start = rank * base + min(rank, remainder)
+                owner[start : start + local_num_experts] = rank
+
+        owner = owner.to(self.pynccl_comm.device)
+        self._expert_owner_maps[key] = owner
+        return owner
+
+    # ------------------------------------------------------------------
+    # Sparse dispatch
+    # ------------------------------------------------------------------
+    def dispatch_sparse(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_owner: torch.Tensor,
+    ) -> Sm70SparseEpDispatchResult:
+        """Dispatch only the tokens that are routed to a peer rank.
+
+        Args:
+            hidden_states: Local hidden states of shape ``[num_tokens, H]``.
+            topk_weights: Local router weights of shape ``[num_tokens, K]``.
+            topk_ids: Local global expert ids of shape ``[num_tokens, K]``.
+            expert_owner: Global expert id -> owning rank map.
+
+        Returns:
+            The hidden states and the routing metadata of the received pairs
+            followed by the pairs that are computed locally.
+        """
+        assert self._sparse_enabled, (
+            f"the SM70 sparse EP backend is unavailable: {self._unsupported_reason}"
+        )
+        assert hidden_states.dtype == torch.float16, (
+            "the SM70 sparse EP backend only supports FP16 activations, got "
+            f"{hidden_states.dtype}"
+        )
+        assert topk_ids.shape == topk_weights.shape, (
+            f"topk ids {topk_ids.shape} and weights {topk_weights.shape} "
+            f"must have the same shape"
+        )
+
+        device = hidden_states.device
+        num_tokens, hidden_size = hidden_states.shape
+        top_k = topk_ids.shape[1]
+        world_size = self.world_size
+
+        layout = self._build_layout(
+            topk_ids=topk_ids,
+            expert_owner=expert_owner,
+            num_tokens=num_tokens,
+        )
+
+        pair_token = layout.pair_token
+        send_hidden = hidden_states.index_select(0, pair_token.to(torch.int64))
+        send_meta = self._pack_meta(
+            topk_ids.index_select(0, pair_token.to(torch.int64)),
+            topk_weights.index_select(0, pair_token.to(torch.int64)),
+            pair_token,
+        )
+
+        recv_hidden = torch.empty(
+            layout.num_recv_pairs,
+            hidden_size,
+            dtype=hidden_states.dtype,
+            device=device,
+        )
+        recv_meta = torch.empty(
+            layout.num_recv_pairs,
+            2 * top_k + 1,
+            dtype=torch.int32,
+            device=device,
+        )
+
+        ops = []
+        for peer in range(world_size):
+            if peer == self.rank:
+                continue
+            send_start, send_end = (
+                layout.send_offsets[peer],
+                layout.send_offsets[peer + 1],
+            )
+            recv_start, recv_end = (
+                layout.recv_offsets[peer],
+                layout.recv_offsets[peer + 1],
+            )
+            if send_end > send_start:
+                ops.append(
+                    self._make_p2p_op(
+                        torch.distributed.isend,
+                        send_hidden[send_start:send_end],
+                        peer,
+                    )
+                )
+                ops.append(
+                    self._make_p2p_op(
+                        torch.distributed.isend,
+                        send_meta[send_start:send_end],
+                        peer,
+                    )
+                )
+            if recv_end > recv_start:
+                ops.append(
+                    self._make_p2p_op(
+                        torch.distributed.irecv,
+                        recv_hidden[recv_start:recv_end],
+                        peer,
+                    )
+                )
+                ops.append(
+                    self._make_p2p_op(
+                        torch.distributed.irecv,
+                        recv_meta[recv_start:recv_end],
+                        peer,
+                    )
+                )
+        if ops:
+            self.pynccl_comm.batch_isend_irecv(ops)
+
+        recv_topk_ids, recv_topk_weights = self._unpack_meta(recv_meta, top_k)
+
+        # The pairs that belong to the local experts are computed locally and
+        # are appended to the received rows.
+        local_token = layout.local_token
+        local_hidden = hidden_states.index_select(0, local_token.to(torch.int64))
+        local_ids = topk_ids.index_select(0, local_token.to(torch.int64))
+        local_weights = topk_weights.index_select(0, local_token.to(torch.int64))
+
+        dispatched_hidden = torch.cat([recv_hidden, local_hidden], dim=0)
+        dispatched_ids = torch.cat([recv_topk_ids, local_ids], dim=0)
+        dispatched_weights = torch.cat([recv_topk_weights, local_weights], dim=0)
+
+        bytes_per_pair = (
+            hidden_size * hidden_states.element_size() + (2 * top_k + 1) * 4
+        )
+        self.metrics.dispatch_calls += 1
+        self.metrics.dispatched_pairs += layout.num_pairs
+        self.metrics.local_pairs += layout.num_local_pairs
+        self.metrics.local_routes += num_tokens * top_k
+        self.metrics.dispatch_bytes_sent += layout.num_pairs * bytes_per_pair
+        self.metrics.dispatch_bytes_received += layout.num_recv_pairs * bytes_per_pair
+        self.metrics.count_exchange_bytes += world_size * world_size * 4
+
+        return Sm70SparseEpDispatchResult(
+            hidden_states=dispatched_hidden,
+            topk_weights=dispatched_weights,
+            topk_ids=dispatched_ids,
+            layout=layout,
+            src_token_index=pair_token,
+            local_token_index=local_token,
+        )
+
+    def combine_sparse(
+        self,
+        result: Sm70SparseEpDispatchResult,
+        partial_output: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return the per-token partial outputs and accumulate them locally.
+
+        ``partial_output`` holds the output of the local experts for every
+        dispatched row. The rows of the peer ranks are sent back to their
+        source rank, which sums the partial results of all ranks that owned
+        one of the experts of the token. The locally computed rows are added
+        to the output directly.
+        """
+        layout = result.layout
+        device = partial_output.device
+        hidden_size = partial_output.shape[1]
+        world_size = self.world_size
+
+        send_buf = torch.empty(
+            layout.num_pairs,
+            hidden_size,
+            dtype=partial_output.dtype,
+            device=device,
+        )
+
+        ops = []
+        for peer in range(world_size):
+            if peer == self.rank:
+                continue
+            send_start, send_end = (
+                layout.send_offsets[peer],
+                layout.send_offsets[peer + 1],
+            )
+            recv_start, recv_end = (
+                layout.recv_offsets[peer],
+                layout.recv_offsets[peer + 1],
+            )
+            if recv_end > recv_start:
+                ops.append(
+                    self._make_p2p_op(
+                        torch.distributed.isend,
+                        partial_output[recv_start:recv_end],
+                        peer,
+                    )
+                )
+            if send_end > send_start:
+                ops.append(
+                    self._make_p2p_op(
+                        torch.distributed.irecv,
+                        send_buf[send_start:send_end],
+                        peer,
+                    )
+                )
+        if ops:
+            self.pynccl_comm.batch_isend_irecv(ops)
+
+        output = torch.zeros(
+            layout.num_local_tokens,
+            hidden_size,
+            dtype=torch.float32,
+            device=device,
+        )
+        if layout.num_pairs > 0:
+            output.index_add_(
+                0,
+                result.src_token_index.to(torch.int64),
+                send_buf.to(torch.float32),
+            )
+        if layout.num_local_pairs > 0:
+            local_partial = partial_output[layout.num_recv_pairs :]
+            output.index_add_(
+                0,
+                result.local_token_index.to(torch.int64),
+                local_partial.to(torch.float32),
+            )
+
+        self.metrics.combine_bytes_sent += layout.num_recv_pairs * (
+            hidden_size * partial_output.element_size()
+        )
+        self.metrics.combine_bytes_received += layout.num_pairs * (
+            hidden_size * partial_output.element_size()
+        )
+
+        return output.to(partial_output.dtype)
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+    def _build_layout(
+        self,
+        topk_ids: torch.Tensor,
+        expert_owner: torch.Tensor,
+        num_tokens: int,
+    ) -> Sm70SparseEpLayout:
+        """Compute the routing layout of the local tokens.
+
+        The computation is fully on device; a single host transfer is used to
+        learn the per-peer pair counts, which are required to size the NCCL
+        send/recv buffers.
+        """
+        world_size = self.world_size
+        device = topk_ids.device
+        top_k = topk_ids.shape[1]
+        my_rank = self.rank
+
+        flat_ids = topk_ids.reshape(-1).to(torch.int64)
+        dest = expert_owner.to(torch.int64).index_select(0, flat_ids)
+        token = torch.arange(num_tokens, device=device, dtype=torch.int64)
+        token = token.repeat_interleave(top_k)
+
+        # Sorting by (destination, token) groups the routes per peer and
+        # makes the duplicate routes of one token collapse into a single pair.
+        key = dest * (num_tokens + 1) + token
+        sorted_key, sort_index = torch.sort(key)
+        sorted_dest = dest.index_select(0, sort_index)
+        sorted_token = token.index_select(0, sort_index)
+
+        is_new = torch.ones_like(sorted_key, dtype=torch.bool)
+        is_new[1:] = sorted_key[1:] != sorted_key[:-1]
+        # The experts of the local rank are computed locally, only the pairs
+        # of the peer ranks have to be exchanged.
+        is_remote = is_new & (sorted_dest != my_rank)
+        is_local = is_new & (sorted_dest == my_rank)
+
+        # Number of unique (destination, token) pairs per peer.
+        pair_counts = torch.zeros(world_size, dtype=torch.int32, device=device)
+        pair_counts.scatter_add_(0, sorted_dest, is_remote.to(torch.int32))
+
+        # Exchange the per-peer counts. Every rank publishes the counts of
+        # all peers, so a single all-gather is enough.
+        counts = torch.empty(world_size, world_size, dtype=torch.int32, device=device)
+        self.pynccl_comm.all_gather(counts, pair_counts)
+
+        # Single host synchronization: the peer counts and the number of pairs
+        # are needed to size the send/recv buffers.
+        host_info = torch.empty(
+            world_size * world_size + 2, dtype=torch.int32, device=device
+        )
+        host_info[: world_size * world_size] = counts.reshape(-1)
+        host_info[world_size * world_size] = pair_counts.sum()
+        host_info[world_size * world_size + 1] = is_local.sum()
+        host_info = host_info.cpu()
+
+        counts_host = host_info[: world_size * world_size].view(world_size, world_size)
+        num_pairs = int(host_info[world_size * world_size])
+        num_local_pairs = int(host_info[world_size * world_size + 1])
+        send_counts = counts_host[self.rank].tolist()
+        recv_counts = counts_host[:, self.rank].tolist()
+
+        send_offsets = _prefix_sums(send_counts)
+        recv_offsets = _prefix_sums(recv_counts)
+
+        # Compact the unique pairs into dense buffers. The buffers are sized
+        # with the worst case number of pairs so that no extra host
+        # synchronization is needed; the dropped routes are redirected to a
+        # dump slot.
+        max_remote = num_tokens * min(top_k, world_size)
+        pair_token = _compact_token_indices(is_remote, sorted_token, max_remote, device)
+        local_token = _compact_token_indices(is_local, sorted_token, num_tokens, device)
+
+        return Sm70SparseEpLayout(
+            num_local_tokens=num_tokens,
+            num_pairs=num_pairs,
+            num_recv_pairs=recv_offsets[-1],
+            num_local_pairs=num_local_pairs,
+            pair_token=pair_token[:num_pairs].contiguous(),
+            local_token=local_token[:num_local_pairs].contiguous(),
+            send_counts=send_counts,
+            recv_counts=recv_counts,
+            send_offsets=send_offsets,
+            recv_offsets=recv_offsets,
+        )
+
+    @staticmethod
+    def _pack_meta(
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        src_token_index: torch.Tensor,
+    ) -> torch.Tensor:
+        """Pack the routing metadata into a single int32 buffer.
+
+        Layout of the ``[num_pairs, 2 * top_k + 1]`` buffer:
+
+        - ``[0, top_k)``: the global expert ids;
+        - ``[top_k, 2 * top_k)``: the router weights, bitcast to int32;
+        - ``[2 * top_k]``: the source token index.
+        """
+        num_pairs, top_k = topk_ids.shape
+        meta = torch.empty(
+            num_pairs, 2 * top_k + 1, dtype=torch.int32, device=topk_ids.device
+        )
+        meta[:, :top_k] = topk_ids.to(torch.int32)
+        meta[:, top_k : 2 * top_k] = topk_weights.to(torch.float32).view(torch.int32)
+        meta[:, 2 * top_k] = src_token_index.to(torch.int32)
+        return meta
+
+    @staticmethod
+    def _unpack_meta(
+        meta: torch.Tensor, top_k: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Inverse of :meth:`_pack_meta`."""
+        topk_ids = meta[:, :top_k].contiguous()
+        weights = meta.view(torch.float32)[:, top_k : 2 * top_k].contiguous()
+        return topk_ids, weights
+
+    def _make_p2p_op(self, op, tensor: torch.Tensor, peer: int):
+        """Build a P2P operation for the NCCL communicator of this group."""
+        p2p_op = P2POp(op, tensor, group=self.cpu_group, group_peer=peer)
+        p2p_op.op = op
+        p2p_op.tensor = tensor
+        p2p_op.peer = peer
+        p2p_op.group_peer = peer
+        return p2p_op
+
+    # ------------------------------------------------------------------
+    # allgather_reducescatter compatible interface
+    # ------------------------------------------------------------------
+    def dispatch_router_logits(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        is_sequence_parallel: bool = False,
+        extra_tensors: list[torch.Tensor] | None = None,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]
+    ):
+        raise NotImplementedError(
+            "the SM70 sparse EP backend routes tokens instead of router "
+            "logits and does not implement dispatch_router_logits"
+        )
+
+    def dispatch(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        is_sequence_parallel: bool = False,
+        extra_tensors: list[torch.Tensor] | None = None,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]
+    ):
+        raise NotImplementedError(
+            "the SM70 sparse EP backend routes tokens instead of router "
+            "logits and does not implement dispatch"
+        )
+
+    def combine(
+        self, hidden_states: torch.Tensor, is_sequence_parallel: bool = False
+    ) -> torch.Tensor:
+        raise NotImplementedError(
+            "the SM70 sparse EP backend combines partial outputs with "
+            "combine_sparse() and does not implement combine"
+        )
+
+    def destroy(self):
+        pass
+
+
+def _prefix_sums(counts: list[int]) -> list[int]:
+    offsets = [0]
+    for count in counts:
+        offsets.append(offsets[-1] + count)
+    return offsets
+
+
+def _compact_token_indices(
+    mask: torch.Tensor,
+    sorted_token: torch.Tensor,
+    max_pairs: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Compact the token indices of the routes selected by ``mask``.
+
+    The result is a dense buffer of ``max_pairs + 1`` entries: the selected
+    routes are stored at the front, the dropped routes are redirected to the
+    last (dump) slot so that the buffer size stays independent of the data.
+    """
+    position = torch.cumsum(mask.to(torch.int64), 0) - 1
+    position = torch.where(mask, position, torch.full_like(position, max_pairs))
+    values = torch.zeros(max_pairs + 1, dtype=torch.int32, device=device)
+    values.scatter_(0, position, sorted_token.to(torch.int32))
+    return values
 
 
 class DeepEPAll2AllManagerBase(All2AllManagerBase):

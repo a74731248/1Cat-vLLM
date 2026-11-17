@@ -5,7 +5,7 @@ from typing import Any
 
 import torch
 
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import (
     get_ep_group,
 )
@@ -279,6 +279,49 @@ def maybe_make_prepare_finalize(
             is_sequence_parallel=moe.moe_parallel_config.is_sequence_parallel,
             num_dispatchers=all2all_manager.world_size,
         )
+
+    elif moe.use_sm70_sparse_ep_kernels and allow_new_interface and not use_monolithic:
+        # The sparse backend routes the tokens instead of the router logits,
+        # so it cannot use the monolithic prepare/finalize.
+        if not getattr(all2all_manager, "supports_sparse_dispatch", False):
+            # The backend rejected the topology and fell back to the
+            # allgather_reducescatter manager at startup.
+            logger.warning(
+                "The SM70 sparse expert parallel backend is unavailable, "
+                "using the allgather_reducescatter prepare/finalize."
+            )
+            prepare_finalize = make_moe_prepare_and_finalize_naive_dp_ep(
+                use_monolithic=use_monolithic,
+                is_sequence_parallel=moe.moe_parallel_config.is_sequence_parallel,
+                num_dispatchers=all2all_manager.world_size,
+            )
+        else:
+            from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+                sm70_sparse_ep,
+            )
+
+            placement_strategy = "linear"
+            vllm_config = get_current_vllm_config_or_none()
+            parallel_config = (
+                vllm_config.parallel_config if vllm_config is not None else None
+            )
+            if parallel_config is not None:
+                if parallel_config.expert_placement_strategy == "round_robin":
+                    logger.warning(
+                        "The SM70 sparse expert parallel backend does not "
+                        "support the round robin expert placement, using the "
+                        "linear placement instead."
+                    )
+                else:
+                    placement_strategy = parallel_config.expert_placement_strategy
+
+            prepare_finalize = (
+                sm70_sparse_ep.make_moe_prepare_and_finalize_sm70_sparse_ep(
+                    manager=all2all_manager,
+                    num_global_experts=moe.num_experts,
+                    placement_strategy=placement_strategy,
+                )
+            )
 
     elif moe.use_nixl_ep_kernels:
         assert quant_config is not None

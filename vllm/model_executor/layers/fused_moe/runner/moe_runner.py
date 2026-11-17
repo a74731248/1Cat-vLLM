@@ -3,6 +3,7 @@
 import os
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
@@ -50,6 +51,14 @@ from vllm.utils.torch_utils import (
 logger = init_logger(__name__)
 _SM70_MOE_RUNNER_DUMP_BUFFERS: dict[str, torch.Tensor] = {}
 _SM70_MOE_RUNNER_DUMP_META: dict[str, dict[str, object]] = {}
+
+
+@dataclass
+class _SparseEPState:
+    """Bookkeeping of one sparse expert parallel dispatch round."""
+
+    manager: object
+    result: object
 
 
 def _sm70_parse_int_ranges(raw_ranges: str | None) -> set[int] | None:
@@ -723,6 +732,7 @@ class MoERunner(MoERunnerInterface):
         router_logits: torch.Tensor,
         shared_experts_input: torch.Tensor | None,
         input_ids: torch.Tensor | None = None,
+        topk_override: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
         """Run expert routing and the fused MoE kernel via the quant method.
 
@@ -742,11 +752,16 @@ class MoERunner(MoERunnerInterface):
                 input_ids=input_ids,
             )
         else:
-            topk_weights, topk_ids = self.router.select_experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                input_ids=input_ids,
-            )
+            if topk_override is not None:
+                # The sparse expert parallel backend routes the tokens
+                # before the experts run, so the routing is already known.
+                topk_weights, topk_ids = topk_override
+            else:
+                topk_weights, topk_ids = self.router.select_experts(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    input_ids=input_ids,
+                )
             topk_weights = _sm70_dump_moe_runner_tensor(
                 topk_weights,
                 "moe_topk_weights",
@@ -971,6 +986,59 @@ class MoERunner(MoERunnerInterface):
             self.moe_config.dp_size > 1 and not self._quant_method.supports_internal_mk
         )
 
+    def _sparse_ep_manager(self):
+        """Return the sparse EP manager when the active backend supports it.
+
+        The sparse backend routes the tokens instead of the router logits, so
+        it can only be used by quant methods that consume
+        ``(hidden_states, topk_weights, topk_ids)``. The manager itself
+        rejects unsupported topologies at startup, in which case the
+        allgather_reducescatter path is used instead.
+        """
+        if not self.moe_config.use_sm70_sparse_ep_kernels:
+            return None
+        if self._quant_method.is_monolithic:
+            return None
+        if self._quant_method.supports_internal_mk:
+            # The modular kernel dispatches and combines the tokens itself
+            # through the sparse prepare/finalize, dispatching here as well
+            # would send every token twice.
+            return None
+        if self.moe_config.pcp_size > 1 or self.moe_config.is_sequence_parallel:
+            return None
+        try:
+            ep_group = get_ep_group()
+        except AssertionError:
+            return None
+        if ep_group is None or ep_group.device_communicator is None:
+            return None
+        manager = ep_group.device_communicator.all2all_manager
+        if manager is None:
+            return None
+        if not getattr(manager, "supports_sparse_dispatch", False):
+            return None
+        return manager
+
+    def _sparse_dispatch(
+        self,
+        manager,
+        layer: torch.nn.Module,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ):
+        """Send only the tokens that are routed to a peer rank."""
+        expert_owner = manager.get_expert_owner_map(
+            num_global_experts=layer.global_num_experts,
+            placement_strategy=layer.expert_placement_strategy,
+        )
+        return manager.dispatch_sparse(
+            hidden_states,
+            topk_weights,
+            topk_ids,
+            expert_owner,
+        )
+
     def _maybe_dispatch(
         self,
         layer: torch.nn.Module,
@@ -1009,8 +1077,13 @@ class MoERunner(MoERunnerInterface):
         self,
         shared_output: torch.Tensor | None,
         hidden_states: torch.Tensor,
+        sparse_state: _SparseEPState | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
-        if self.do_naive_dispatch_combine:
+        if sparse_state is not None:
+            hidden_states = sparse_state.manager.combine_sparse(
+                sparse_state.result, hidden_states
+            )
+        elif self.do_naive_dispatch_combine:
             hidden_states = get_ep_group().combine(
                 hidden_states, self.moe_config.is_sequence_parallel
             )
@@ -1072,11 +1145,36 @@ class MoERunner(MoERunnerInterface):
             # TODO(bnell): parts of the dispatch/combine steps will go away once
             # #32567 lands and the remaining kernels are made MKs.  The PCP
             # code will probably remain
-            hidden_states, router_logits = self._maybe_dispatch(
-                layer,
-                hidden_states,
-                router_logits,
-            )
+            sparse_manager = self._sparse_ep_manager()
+            sparse_state: _SparseEPState | None = None
+            topk_override: tuple[torch.Tensor, torch.Tensor] | None = None
+            if sparse_manager is not None:
+                # The sparse backend routes the tokens instead of the router
+                # logits, so the routing has to happen before the dispatch.
+                topk_weights, topk_ids = self.router.select_experts(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    input_ids=input_ids,
+                )
+                sparse_result = self._sparse_dispatch(
+                    sparse_manager,
+                    layer,
+                    hidden_states,
+                    topk_weights,
+                    topk_ids,
+                )
+                hidden_states = sparse_result.hidden_states
+                topk_override = (
+                    sparse_result.topk_weights,
+                    sparse_result.topk_ids,
+                )
+                sparse_state = _SparseEPState(sparse_manager, sparse_result)
+            else:
+                hidden_states, router_logits = self._maybe_dispatch(
+                    layer,
+                    hidden_states,
+                    router_logits,
+                )
 
             shared_output, hidden_states = self._apply_quant_method(
                 layer=layer,
@@ -1084,9 +1182,11 @@ class MoERunner(MoERunnerInterface):
                 router_logits=router_logits,
                 shared_experts_input=shared_experts_input,
                 input_ids=input_ids,
+                topk_override=topk_override,
             )
 
             return self._maybe_combine(
                 shared_output,
                 hidden_states,
+                sparse_state,
             )

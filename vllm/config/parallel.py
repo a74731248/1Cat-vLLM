@@ -29,6 +29,81 @@ else:
     Executor = Any
 
 logger = init_logger(__name__)
+
+# The sparse expert parallel backend is only supported on the SM70 (V100)
+# platform with a single node and a fully connected group of GPUs.
+_SM70_SPARSE_EP_COMPUTE_CAPABILITY = (7, 0)
+_SM70_SPARSE_EP_WORLD_SIZES = (2, 4, 8)
+# The topology of the GPUs is read once, in the process that builds the
+# configuration, and the verdict is passed to the engine processes with this
+# environment variable.
+_SM70_SPARSE_EP_TOPOLOGY_ENV = "VLLM_SM70_SPARSE_EP_TOPOLOGY"
+
+
+def _sm70_sparse_ep_topology_reason(ep_size: int) -> str | None:
+    """Return why the sparse expert parallel backend cannot be used.
+
+    The topology is read with NVML, which does not initialize CUDA, so the
+    check runs in the process that builds the configuration, before the
+    workers are started. The check must not run in the workers: the workers
+    of the expert parallel group are started at the same time and a
+    concurrent NVML query in every worker corrupts the peer mappings of the
+    driver, which makes the CUDA kernels that run afterwards fail with an
+    illegal memory access.
+
+    The verdict is cached in an environment variable, so that the engine
+    processes inherit the result of the check instead of repeating it.
+
+    Args:
+        ep_size: The number of GPUs of the expert parallel group.
+
+    Returns:
+        The reason why the backend is unavailable, or None when it is
+        available.
+    """
+    cached = os.environ.get(_SM70_SPARSE_EP_TOPOLOGY_ENV)
+    if cached is not None:
+        if cached == "ok":
+            return None
+        return cached.removeprefix("unsupported: ")
+
+    reason: str | None = None
+    device_count = torch.cuda.device_count()
+    if device_count < ep_size:
+        reason = (
+            f"the expert parallel group needs {ep_size} GPUs but only "
+            f"{device_count} are visible"
+        )
+    else:
+        for device_id in range(ep_size):
+            capability = current_platform.get_device_capability(device_id)
+            if capability is None or tuple(capability) != (
+                _SM70_SPARSE_EP_COMPUTE_CAPABILITY
+            ):
+                reason = (
+                    f"GPU {device_id} has the compute capability "
+                    f"{capability}, but only "
+                    f"{_SM70_SPARSE_EP_COMPUTE_CAPABILITY[0]}."
+                    f"{_SM70_SPARSE_EP_COMPUTE_CAPABILITY[1]} is supported"
+                )
+                break
+        if reason is None:
+            physical_device_ids = [
+                current_platform.device_id_to_physical_device_id(device_id)
+                for device_id in range(ep_size)
+            ]
+            if not current_platform.is_fully_connected(physical_device_ids):
+                reason = (
+                    "the GPUs of the expert parallel group are not connected "
+                    "by an active NVLink"
+                )
+
+    os.environ[_SM70_SPARSE_EP_TOPOLOGY_ENV] = (
+        "ok" if reason is None else f"unsupported: {reason}"
+    )
+    return reason
+
+
 _NUMACTL_CPUSET_PATTERN = re.compile(r"^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$")
 
 ExpertPlacementStrategy = Literal["linear", "round_robin"]
@@ -46,6 +121,7 @@ All2AllBackend = Literal[
     "mori_low_latency",
     "nixl_ep",
     "allgather_reducescatter",
+    "sm70_sparse_ep",
     "flashinfer_all2allv",  # temporary alias for flashinfer_nvlink_two_sided
     "flashinfer_nvlink_two_sided",
     "flashinfer_nvlink_one_sided",
@@ -176,6 +252,10 @@ class ParallelConfig:
     """All2All backend for MoE expert parallel communication. Available options:
 
     - "allgather_reducescatter": All2all based on allgather and reducescatter
+    - "sm70_sparse_ep": Sparse token dispatch for SM70 (V100) expert
+      parallelism. Only routed tokens are sent to the rank that owns the
+      target expert. Falls back to "allgather_reducescatter" when the
+      topology is not supported.
     - "deepep_high_throughput": Use deepep high-throughput kernels
     - "deepep_low_latency": Use deepep low-latency kernels
     - "mori_high_throughput": MoRI EP with InterNodeV1 for multi-node
@@ -419,6 +499,41 @@ class ParallelConfig:
                     )
         return value
 
+    def _check_sm70_sparse_ep(self) -> str | None:
+        """Return why the sparse expert parallel backend cannot be used.
+
+        The checks that need the topology of the GPUs are done with NVML in
+        this process, the checks that need the state of the expert parallel
+        group are done in the workers.
+        """
+        if not self.enable_expert_parallel:
+            return "expert parallelism is not enabled"
+        if self.tensor_parallel_size != 1:
+            return (
+                f"the tensor parallel size is {self.tensor_parallel_size}, "
+                "but only 1 is supported"
+            )
+        if self.pipeline_parallel_size != 1:
+            return (
+                f"the pipeline parallel size is {self.pipeline_parallel_size}, "
+                "but only 1 is supported"
+            )
+        if self.data_parallel_size_local != self.data_parallel_size:
+            return (
+                "the expert parallel group spans several nodes "
+                f"({self.data_parallel_size_local} of {self.data_parallel_size} "
+                "data parallel ranks are local)"
+            )
+
+        ep_size = self.data_parallel_size * self.tensor_parallel_size
+        if ep_size not in _SM70_SPARSE_EP_WORLD_SIZES:
+            return (
+                f"the expert parallel size is {ep_size}, which is outside the "
+                f"supported set {list(_SM70_SPARSE_EP_WORLD_SIZES)}"
+            )
+
+        return _sm70_sparse_ep_topology_reason(ep_size)
+
     @model_validator(mode="after")
     def _validate_parallel_config(self) -> Self:
         if self._api_process_rank >= self._api_process_count:
@@ -435,6 +550,16 @@ class ParallelConfig:
                 self.all2all_backend,
             )
             self.all2all_backend = "allgather_reducescatter"
+
+        if self.all2all_backend == "sm70_sparse_ep":
+            reason = self._check_sm70_sparse_ep()
+            if reason is not None:
+                logger.warning(
+                    "The 'sm70_sparse_ep' all2all backend is not available "
+                    "(%s). Falling back to 'allgather_reducescatter'.",
+                    reason,
+                )
+                self.all2all_backend = "allgather_reducescatter"
 
         if self.data_parallel_size_local > self.data_parallel_size:
             raise ValueError(

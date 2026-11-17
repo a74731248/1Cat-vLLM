@@ -43,6 +43,34 @@ def _use_temporary_buffers_for_dummy_or_capture() -> bool:
     return is_forward_context_available() and get_forward_context().is_dummy_run
 
 
+def _expand_single_token_for_expert_map(
+    layer: RoutedExperts,
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]:
+    """Duplicate a single token when the experts are distributed over ranks.
+
+    The single-token fast paths of this kernel index the local expert weights
+    with the expert id of the route and ignore the expert map. With expert
+    parallelism the route ids are global, so those paths would read outside
+    the local weight table and would compute the experts of the other ranks.
+    Duplicating the row runs the regular path instead, the duplicate output
+    is dropped by the caller.
+
+    Returns:
+        The (possibly duplicated) inputs and whether a row was duplicated.
+    """
+    if x.shape[0] != 1 or getattr(layer, "expert_map", None) is None:
+        return x, topk_weights, topk_ids, False
+    return (
+        torch.cat([x, x], dim=0),
+        torch.cat([topk_weights, topk_weights], dim=0),
+        torch.cat([topk_ids, topk_ids], dim=0),
+        True,
+    )
+
+
 def _single_token_weighted_reduce_enabled() -> bool:
     if not (
         envs.VLLM_SM70_MOE_SINGLE_TOKEN_FASTPATH
@@ -1008,6 +1036,9 @@ class AWQSM70MoEMethod(FusedMoEMethodBase):
                 "SM70 AWQ MoE does not support apply_router_weight_on_input yet."
             )
 
+        x, topk_weights, topk_ids, duplicated_row = (
+            _expand_single_token_for_expert_map(layer, x, topk_weights, topk_ids)
+        )
         num_tokens = x.shape[0]
         top_k = topk_ids.shape[1]
         total_slots = num_tokens * top_k
@@ -1685,6 +1716,8 @@ class AWQSM70MoEMethod(FusedMoEMethodBase):
                 )
             _write_compare_dense_record(record)
         output = _dump_awq_moe_buffer(layer, output, "output")
+        if duplicated_row:
+            output = output[:1]
         return output
 
     def apply_monolithic(
