@@ -4,6 +4,7 @@
 import atexit
 import os
 import random
+import time
 
 import pytest
 import torch
@@ -28,7 +29,14 @@ def _distributed_worker_wrapper(fn, env, world_size, args, rank, skip_queue):
         raise
 
 
-def distributed_run(fn, world_size, *args):
+def distributed_run(fn, world_size, *args, timeout: float | None = None):
+    """Run `fn` in `world_size` processes and check that all of them succeed.
+
+    Args:
+        timeout: Optional budget in seconds for the whole test. A test that
+            runs a collective operation never finishes when the collective
+            is broken, the budget turns such a hang into a failure.
+    """
     number_of_processes = world_size
     processes: list[mp.Process] = []
     skip_queue: mp.SimpleQueue = mp.SimpleQueue()
@@ -47,8 +55,25 @@ def distributed_run(fn, world_size, *args):
         processes.append(p)
         p.start()
 
+    deadline = None if timeout is None else time.monotonic() + timeout
     for p in processes:
-        p.join()
+        if deadline is None:
+            p.join()
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        p.join(remaining)
+
+    if deadline is not None and any(p.is_alive() for p in processes):
+        for p in processes:
+            p.terminate()
+        for p in processes:
+            p.join(5)
+        raise AssertionError(
+            f"The distributed test did not finish within {timeout} seconds. "
+            "A collective operation of the test most likely never completes."
+        )
 
     skipped: list[tuple[int, str]] = []
     while not skip_queue.empty():

@@ -152,3 +152,51 @@ def test_commit_eplb_maps_for_layer():
 
     # Layer 1 untouched
     assert torch.equal(model_state.physical_to_logical_map[1], original_phy2log[1])
+
+
+def test_eplb_communicator_auto_selection():
+    """The EPLB communicator is chosen from the EPLB mode and the platform.
+
+    The synchronous exchange can use the device process group, the weights
+    then travel over NVLink. The asynchronous exchange cannot use it,
+    because NCCL does not support the multi stream use of async EPLB.
+    """
+    from vllm.config.parallel import ParallelConfig
+    from vllm.platforms import current_platform
+
+    def make_config(**eplb_config):
+        return ParallelConfig(
+            enable_eplb=True,
+            enable_expert_parallel=True,
+            data_parallel_size=4,
+            eplb_config=eplb_config,
+        )
+
+    expected = "torch_nccl" if current_platform.is_cuda_alike() else "torch_gloo"
+    assert make_config().eplb_config.communicator == expected
+    assert make_config(use_async=True).eplb_config.communicator == "torch_gloo"
+
+    # An explicit choice is never overwritten.
+    assert (
+        make_config(communicator="torch_gloo").eplb_config.communicator == "torch_gloo"
+    )
+
+
+def test_awq_sm70_eplb_excludes_the_pointer_tables():
+    """The TurboMind pointer tables must not be exchanged between ranks.
+
+    The tables hold the device addresses of the per expert weights of the
+    rank that created them, another rank cannot use them.
+    """
+    from vllm.model_executor.layers.quantization.awq_sm70_moe import (
+        AWQSM70MoEMethod,
+    )
+
+    method = AWQSM70MoEMethod.__new__(AWQSM70MoEMethod)
+    assert method.supports_eplb is True
+    assert method.get_eplb_excluded_params() == {
+        "w13_strided_ptrs_w",
+        "w13_strided_ptrs_s",
+        "w2_strided_ptrs_w",
+        "w2_strided_ptrs_s",
+    }

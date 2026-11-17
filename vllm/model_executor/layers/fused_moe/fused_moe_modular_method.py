@@ -64,6 +64,9 @@ class FusedMoEModularMethod(FusedMoEMethodBase, CustomOp):
     def supports_eplb(self) -> bool:
         return self.old_quant_method.supports_eplb
 
+    def get_eplb_excluded_params(self) -> set[str]:
+        return self.old_quant_method.get_eplb_excluded_params()
+
     @property
     def method_name(self) -> str:
         return self.old_quant_method.method_name

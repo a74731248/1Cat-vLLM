@@ -1256,11 +1256,17 @@ class FusedMoE(PluggableLayer):
             "runner.routed_output_transform.",
         )
 
+        # Parameters that the quant method derives from the expert weights.
+        # They are not weights themselves, so they must not be exchanged
+        # between the ranks during an EPLB rebalance.
+        excluded_params = self.base_quant_method.get_eplb_excluded_params()
+
         assert all(
             weight.is_contiguous()
             for name, weight in weights
             if not name.startswith(NON_EXPERT_PREFIXES)
             and name not in NON_EXPERT_WEIGHTS
+            and name not in excluded_params
         )
 
         return [
@@ -1269,6 +1275,7 @@ class FusedMoE(PluggableLayer):
             if name not in NON_EXPERT_WEIGHTS
             and weight.shape != torch.Size([])
             and not name.startswith(NON_EXPERT_PREFIXES)
+            and name not in excluded_params
         ]
 
     def set_eplb_state(

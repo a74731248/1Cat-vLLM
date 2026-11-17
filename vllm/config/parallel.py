@@ -169,7 +169,8 @@ class EPLBConfig:
     - "torch_gloo": Use torch.distributed gloo with CPU staging
     - "nixl": Use NIXL/ RIXL with staged send/recv buffers
     - "pynccl": Use PyNccl send/recv
-    - None: Auto-select backend ("torch_gloo" for async, "torch_nccl" for sync)
+    - None: Auto-select backend ("nixl" if it is available, "torch_gloo" for
+      async EPLB, "torch_nccl" for synchronous EPLB on a CUDA like device)
     """
 
     @model_validator(mode="after")
@@ -1034,15 +1035,24 @@ class ParallelConfig:
                 # support stateless mode), so we use PyNCCL backend
                 self.eplb_config.communicator = "pynccl"
             else:
-                # Avoid torch_nccl: NCCL is fundamentally incompatible
-                # with async EPLB due to multi-stream conflicts, and
-                # batched isend/irecv hangs under high load.
-                # See https://github.com/pytorch/pytorch/issues/174288
-                # Prefer nixl when available; fall back to torch_gloo.
+                # Prefer nixl when available.
                 from vllm.distributed.nixl_utils import is_nixl_available
 
                 if is_nixl_available():
                     self.eplb_config.communicator = "nixl"
+                elif self.eplb_config.use_async:
+                    # Avoid torch_nccl: NCCL is fundamentally incompatible
+                    # with async EPLB due to multi-stream conflicts.
+                    # See https://github.com/pytorch/pytorch/issues/174288
+                    # The gloo backend stages the weights through the host
+                    # memory, it works but it is much slower than the
+                    # device to device transfer over NVLink.
+                    self.eplb_config.communicator = "torch_gloo"
+                elif current_platform.is_cuda_alike():
+                    # The synchronous exchange can use the device process
+                    # group, the weights then travel over NVLink instead of
+                    # being staged through the host memory.
+                    self.eplb_config.communicator = "torch_nccl"
                 else:
                     self.eplb_config.communicator = "torch_gloo"
 

@@ -772,3 +772,198 @@ def test_rearrange_expert_weights_profile_mode(world_size):
         _test_rearrange_expert_weights_profile_mode,
         world_size,
     )
+
+
+def create_expert_weights_with_mixed_structures(
+    num_layers: int,
+    num_local_experts: int,
+    rank: int,
+    device: torch.device,
+    physical_to_logical_mapping: torch.Tensor,
+) -> list[list[torch.Tensor]]:
+    """
+    Create expert weights whose layers do not share one structure.
+
+    A model can quantize only a part of its layers, the first layer then
+    keeps the plain weights while the other layers use a packed weight and
+    a scale tensor. The layers then have a different number of expert
+    weights and different weight shapes, so the rearrangement has to use a
+    matching buffer for every structure.
+
+    Args:
+        physical_to_logical_mapping: Shape (num_layers, total_physical_experts)
+            mapping[layer, physical_pos] = logical_expert_id
+    """
+    expert_weights = []
+
+    for layer in range(num_layers):
+        # The layer that is not quantized has two plain weight matrices, the
+        # quantized layers have a packed weight, its scale and the second
+        # projection.
+        layer_shapes = [(32,), (64,)] if layer == 0 else [(16,), (8,), (48,)]
+
+        layer_weights = []
+        for weight_idx, shape in enumerate(layer_shapes):
+            weight_tensor = torch.zeros(
+                num_local_experts, shape[0], device=device, dtype=torch.float32
+            )
+
+            for local_expert in range(num_local_experts):
+                global_pos = rank * num_local_experts + local_expert
+                logical_expert_id = physical_to_logical_mapping[
+                    layer, global_pos
+                ].item()
+
+                base_value = logical_expert_id * 1000 + layer * 100 + weight_idx * 10
+                weight_tensor[local_expert] = torch.arange(
+                    base_value,
+                    base_value + shape[0],
+                    device=device,
+                    dtype=torch.float32,
+                )
+
+            layer_weights.append(weight_tensor)
+        expert_weights.append(layer_weights)
+
+    return expert_weights
+
+
+def verify_expert_weights_after_shuffle_mixed_structures(
+    expert_weights: list[list[torch.Tensor]],
+    new_indices: torch.Tensor,
+    ep_rank: int,
+    num_local_experts: int,
+) -> bool:
+    """Verify that every slot holds the weights of the expert it owns."""
+    ok = True
+
+    for layer, layer_weights in enumerate(expert_weights):
+        for weight_idx, weight_tensor in enumerate(layer_weights):
+            for local_expert in range(num_local_experts):
+                global_pos = ep_rank * num_local_experts + local_expert
+                expected_logical_expert = new_indices[layer, global_pos].item()
+
+                base_value = (
+                    expected_logical_expert * 1000 + layer * 100 + weight_idx * 10
+                )
+                expected_weights = torch.arange(
+                    base_value,
+                    base_value + weight_tensor.shape[1],
+                    device=weight_tensor.device,
+                    dtype=weight_tensor.dtype,
+                )
+
+                if not torch.equal(weight_tensor[local_expert], expected_weights):
+                    ok = False
+                    print(
+                        "verify_expert_weights_after_shuffle_mixed_structures "
+                        f"failed: rank={ep_rank}, layer={layer}, "
+                        f"weight_idx={weight_idx}, local_expert={local_expert}, "
+                        f"expected_logical_expert={expected_logical_expert}",
+                        flush=True,
+                    )
+
+    return ok
+
+
+def _test_rearrange_expert_weights_mixed_structures(
+    env,
+    world_size,
+    num_layers,
+    num_local_experts,
+    num_logical_experts,
+) -> None:
+    set_env_vars_and_device(env)
+
+    vllm_config = VllmConfig()
+    vllm_config.parallel_config.tensor_parallel_size = world_size
+
+    with set_current_vllm_config(vllm_config):
+        ensure_model_parallel_initialized(
+            tensor_model_parallel_size=world_size, pipeline_model_parallel_size=1
+        )
+
+        ep_group_coordinator = get_tp_group()
+        ep_group = ep_group_coordinator.cpu_group
+        ep_rank = torch.distributed.get_rank()
+        device = torch.device(f"cuda:{ep_rank}")
+
+        total_physical_experts = world_size * num_local_experts
+
+        old_indices = create_expert_indices_with_redundancy(
+            num_layers,
+            num_logical_experts,
+            total_physical_experts,
+            create_redundancy_config(num_logical_experts, total_physical_experts),
+        )
+        new_indices = create_expert_indices_with_redundancy(
+            num_layers,
+            num_logical_experts,
+            total_physical_experts,
+            create_redundancy_config(num_logical_experts, total_physical_experts),
+        )
+
+        expert_weights = create_expert_weights_with_mixed_structures(
+            num_layers, num_local_experts, ep_rank, device, old_indices
+        )
+
+        communicator = create_eplb_communicator_or_raise(
+            group_coordinator=ep_group_coordinator,
+            backend="torch_gloo",
+            expert_weights=expert_weights[0],
+        )
+
+        rearrange_expert_weights_inplace(
+            old_indices,
+            new_indices,
+            expert_weights,
+            ep_group,
+            is_profile=False,
+            communicator=communicator,
+        )
+
+    local_ok = verify_expert_weights_after_shuffle_mixed_structures(
+        expert_weights,
+        new_indices,
+        ep_rank,
+        num_local_experts,
+    )
+    assert_verification_synced(
+        local_ok,
+        "Rearrange verification with mixed layer structures failed on at "
+        "least one rank. See logs for details.",
+    )
+
+
+@pytest.mark.parametrize(
+    "world_size,num_layers,num_local_experts,num_logical_experts",
+    [
+        # 2 GPU, 4 layers, 3 experts per GPU, 4 logical experts
+        (2, 4, 3, 4),
+        # 4 GPU, 4 layers, 2 experts per GPU, 6 logical experts
+        (4, 4, 2, 6),
+    ],
+)
+def test_rearrange_expert_weights_with_mixed_layer_structures(
+    world_size,
+    num_layers,
+    num_local_experts,
+    num_logical_experts,
+):
+    """Test the rearrangement of layers with different weight structures.
+
+    A model that quantizes only a part of its layers has layers with a
+    different number of expert weights. Sharing one buffer between them
+    exchanges the wrong number of bytes and the transfer never finishes.
+    """
+
+    if torch.accelerator.device_count() < world_size:
+        pytest.skip(f"Need at least {world_size} GPUs to run the test")
+    distributed_run(
+        _test_rearrange_expert_weights_mixed_structures,
+        world_size,
+        num_layers,
+        num_local_experts,
+        num_logical_experts,
+        timeout=120,
+    )

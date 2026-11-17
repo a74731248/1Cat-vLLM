@@ -147,6 +147,16 @@ class FusedMoEMethodBase(QuantizeMethodBase):
     def supports_eplb(self) -> bool:
         return False
 
+    def get_eplb_excluded_params(self) -> set[str]:
+        """Names of the layer parameters that EPLB must not move.
+
+        The EPLB rebalance exchanges the expert weights between the expert
+        parallel ranks. A parameter that is derived from the expert weights
+        (for example a table of device pointers into them) cannot be
+        exchanged, because it is only valid on the rank that created it.
+        """
+        return set()
+
     @property
     def method_name(self) -> str:
         return self.__class__.__name__

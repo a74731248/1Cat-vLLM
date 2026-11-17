@@ -1019,7 +1019,20 @@ class AWQSM70MoEMethod(FusedMoEMethodBase):
 
     @property
     def supports_eplb(self) -> bool:
-        return False
+        return True
+
+    def get_eplb_excluded_params(self) -> set[str]:
+        # The TurboMind kernels address the per expert weights through tables
+        # of device pointers. The EPLB rebalance swaps the expert weights in
+        # place, so the addresses stay valid, but the pointer tables
+        # themselves must not be sent to another rank because a pointer of
+        # another rank is not valid on this device.
+        return {
+            "w13_strided_ptrs_w",
+            "w13_strided_ptrs_s",
+            "w2_strided_ptrs_w",
+            "w2_strided_ptrs_s",
+        }
 
     def apply(
         self,

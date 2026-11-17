@@ -559,40 +559,65 @@ def rearrange_expert_weights_inplace(
     ep_rank = ep_group.rank()
     assert num_physical_experts == ep_size * num_local_physical_experts
 
-    first_layer_weights = list(expert_weights[0])
+    # Buffers to hold the expert weights during the exchange.
+    # The layers of a model do not necessarily have the same expert weight
+    # structure, a model can quantize only a part of its layers. A buffer is
+    # therefore kept per weight structure, sharing one buffer between layers
+    # with different shapes would exchange the wrong number of bytes.
+    buffers: dict[tuple, list[torch.Tensor]] = {}
+
+    def _buffer_for(layer_weights: Sequence[torch.Tensor]) -> list[torch.Tensor]:
+        key = tuple((tuple(w.shape), w.dtype) for w in layer_weights)
+        buffer = buffers.get(key)
+        if buffer is None:
+            buffer = [torch.empty_like(w) for w in layer_weights]
+            buffers[key] = buffer
+        return buffer
+
+    def _distinct_weight_structures(
+        layer_weights_list: Sequence[Sequence[torch.Tensor]],
+    ) -> list[list[torch.Tensor]]:
+        """Return one weight list per distinct weight structure."""
+        distinct: list[list[torch.Tensor]] = []
+        seen: set[tuple] = set()
+        for layer_weights in layer_weights_list:
+            key = tuple((tuple(w.shape), w.dtype) for w in layer_weights)
+            if key in seen:
+                continue
+            seen.add(key)
+            distinct.append(list(layer_weights))
+        return distinct
 
     if is_profile:
         if communicator.needs_profile_buffer_reservation:
             # Reserve NCCL communication buffers via a dummy all_gather.
             # Backends that pre-allocate their own transfer buffers
             # skip this to avoid the extra memory spike during profiling.
-            weights_buffer: list[torch.Tensor] = [
-                torch.empty_like(w) for w in first_layer_weights
-            ]
-            for weight, buffer in zip(expert_weights[0], weights_buffer):
-                dummy_recv_buffer = [buffer for _ in range(ep_size)]
-                torch.distributed.barrier()
-                all_gather(
-                    dummy_recv_buffer,
-                    weight,
-                    group=ep_group,
-                )
+            # One reservation per weight structure is enough, the layers
+            # that share a structure also share the buffer.
+            for layer_weights in _distinct_weight_structures(expert_weights):
+                weights_buffer = _buffer_for(layer_weights)
+                for weight, buffer in zip(layer_weights, weights_buffer):
+                    dummy_recv_buffer = [buffer for _ in range(ep_size)]
+                    torch.distributed.barrier()
+                    all_gather(
+                        dummy_recv_buffer,
+                        weight,
+                        group=ep_group,
+                    )
         return
-
-    # Buffers to hold the expert weights during the exchange.
-    # NOTE: Currently we assume the same weights across different layers
-    # have the same shape.
-    weights_buffer = [torch.empty_like(w) for w in first_layer_weights]
 
     old_global_expert_indices_cpu = old_global_expert_indices.cpu().numpy()
     new_global_expert_indices_cpu = new_global_expert_indices.cpu().numpy()
 
     for layer_idx in range(num_moe_layers):
+        layer_weights = list(expert_weights[layer_idx])
+        weights_buffer = _buffer_for(layer_weights)
         transfer_metadata = move_to_buffer(
             num_local_experts=num_local_physical_experts,
             old_indices=old_global_expert_indices_cpu[layer_idx],
             new_indices=new_global_expert_indices_cpu[layer_idx],
-            expert_weights=expert_weights[layer_idx],
+            expert_weights=layer_weights,
             expert_weights_buffers=weights_buffer,
             cuda_stream=None,
             ep_rank=ep_rank,
@@ -600,7 +625,7 @@ def rearrange_expert_weights_inplace(
         )
 
         move_from_buffer(
-            expert_weights=expert_weights[layer_idx],
+            expert_weights=layer_weights,
             expert_weights_buffers=weights_buffer,
             transfer_metadata=transfer_metadata,
             new_indices=new_global_expert_indices_cpu[layer_idx],
