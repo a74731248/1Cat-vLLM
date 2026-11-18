@@ -1042,24 +1042,31 @@ def compute_logical_maps(
         device=device,
     )
 
-    running_count = torch.zeros_like(logical_replica_count)
-    layer_indices = torch.arange(num_layers, device=device)
-    for phys_idx in range(num_physical):
-        # Logical expert at physical slot phys_idx for each layer
-        logical_expert_ids = physical_to_logical_map_view[:, phys_idx]  # [num_layers]
-
-        # Scale up will set the logical expert ids to -1 for all new physical experts.
-        # Only consider "valid" experts when setting up the logical_to_physical map.
-        valid_expert_mask = logical_expert_ids >= 0
-        if not valid_expert_mask.any():
-            continue
-        valid_layers = layer_indices[valid_expert_mask]
-        valid_experts = logical_expert_ids[valid_expert_mask]
-
-        # Use the current running count as the replica index, then increment it.
-        replica_idx = running_count[valid_layers, valid_experts]
-        logical_to_physical_map_out[valid_layers, valid_experts, replica_idx] = phys_idx
-        running_count[valid_layers, valid_experts] += 1
+    physical_indices = torch.arange(num_physical, device=device).repeat(num_layers)
+    layer_indices = torch.repeat_interleave(
+        torch.arange(num_layers, device=device), num_physical
+    )
+    valid_slots = physical_to_logical_map_view.reshape(-1) >= 0
+    logical_experts = physical_to_logical_map_view.reshape(-1)[valid_slots]
+    physical_indices = physical_indices[valid_slots]
+    layer_indices = layer_indices[valid_slots]
+    sorted_indices = torch.argsort(
+        layer_indices * num_logical_experts + logical_experts,
+        stable=True,
+    )
+    logical_experts = logical_experts[sorted_indices]
+    physical_indices = physical_indices[sorted_indices]
+    layer_indices = layer_indices[sorted_indices]
+    counts = torch.bincount(
+        layer_indices * num_logical_experts + logical_experts,
+        minlength=num_layers * num_logical_experts,
+    )
+    replica_indices = torch.arange(logical_experts.numel(), device=device) - (
+        torch.repeat_interleave(torch.cumsum(counts, 0) - counts, counts)
+    )
+    logical_to_physical_map_out[layer_indices, logical_experts, replica_indices] = (
+        physical_indices
+    )
 
     # If computing maps for a single layer, squeeze out the extra layer dimension
     # before returning

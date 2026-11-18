@@ -336,6 +336,15 @@ def test_compute_logical_maps_with_negative_indices():
     assert log2phy[0, 3, 0] == 4
 
 
+def test_compute_logical_maps_with_only_negative_indices():
+    """A scale-up map can contain only unused physical slots."""
+    phy2log = torch.full((2, 4), -1, dtype=torch.int64)
+    log2phy, logcnt = compute_logical_maps(phy2log, 4)
+
+    assert log2phy.shape == (2, 4, 0)
+    assert torch.all(logcnt == 0)
+
+
 if __name__ == "__main__":
     weight = torch.tensor(
         [
