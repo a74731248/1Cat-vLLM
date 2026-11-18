@@ -1009,6 +1009,65 @@ def test_prefill_hybrid_model_mamba_align():
     manager.free(req0)
 
 
+def test_prefill_hybrid_model_mamba_align_reuses_state_at_step_boundary():
+    """Align mode can only reuse a mamba state saved at a step boundary.
+
+    In ``mamba_cache_mode="align"`` the linear-attention state is only saved
+    at the end of a scheduler step, and the last block of the prompt can
+    never be reused because the final token has to be recomputed to produce
+    the next token's logits. A prompt that fits into a single step therefore
+    gets no prefix cache hit at all, while a prompt that spans N steps can
+    only reuse the first N - 1 steps.
+
+    This pins the current semantics so a change in the align-mode state
+    bookkeeping is caught by a unit test instead of a serving regression.
+    """
+    block_size = 16
+    step_size = 4096
+
+    def prefill(num_tokens: int) -> int:
+        kv_cache_config = _make_hybrid_kv_cache_config(
+            block_size, 4096, ["full", "mamba_align"]
+        )
+        manager = KVCacheManager(
+            kv_cache_config,
+            max_model_len=65536,
+            enable_caching=True,
+            hash_block_size=block_size,
+        )
+        token_ids = [(i % 1000) + 1 for i in range(num_tokens)]
+        request = make_request("0", token_ids, block_size, sha256)
+        computed_blocks, num_computed = manager.get_computed_blocks(request)
+        assert num_computed == 0
+
+        done = 0
+        first = True
+        while done < num_tokens:
+            num_new_tokens = min(step_size, num_tokens - done)
+            # The scheduler advances num_computed_tokens before each step.
+            request.num_computed_tokens = done
+            blocks = manager.allocate_slots(
+                request,
+                num_new_tokens,
+                num_computed if first else 0,
+                computed_blocks if first else None,
+            )
+            assert blocks is not None
+            done += num_new_tokens
+            first = False
+
+        repeat = make_request("1", token_ids, block_size, sha256)
+        _, hit = manager.get_computed_blocks(repeat)
+        return hit
+
+    # A single-step prompt has no reusable state block.
+    assert prefill(step_size) == 0
+    # Two steps: only the first step's state can be reused.
+    assert prefill(2 * step_size) == step_size
+    # Three steps: the first two steps can be reused.
+    assert prefill(3 * step_size) == 2 * step_size
+
+
 def test_mamba_align_offload_handoff_tracks_relocated_mtp_boundary():
     """Expose the committed state block, not its stale logical position.
 
