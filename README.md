@@ -225,6 +225,7 @@ python -m vllm.entrypoints.openai.api_server \
   --served-model-name qwen3.6-35b-a3b-awq \
   --trust-remote-code \
   --attention-backend FLASH_ATTN_V100 \
+  --kv-cache-dtype fp8_e5m2 \
   --tensor-parallel-size 4 \
   --gpu-memory-utilization 0.88 \
   --max-model-len 262144 \
@@ -260,6 +261,8 @@ public default.
 
 - FP8 model execution on V100 is experimental.
 - `fp8_e5m2` KV cache can be used experimentally on V100.
+- The 35B-A3B TP4 route favors long contexts (64K+); measured 16K prefill can
+  regress.
 - `fp8_e4m3` is not the recommended V100 option in the current path.
 - Do not add `--calculate-kv-scales` unless you are specifically testing KV
   scale calculation behavior.
