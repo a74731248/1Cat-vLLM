@@ -378,6 +378,7 @@ class OpenAIServingResponses(OpenAIServing):
 
         lora_request = self._maybe_get_adapters(request)
         model_name = self.models.model_name(lora_request)
+        data_parallel_rank = self._get_data_parallel_rank(raw_request)
 
         if self.use_harmony:
             messages, engine_inputs = self._make_request_with_harmony(
@@ -511,6 +512,7 @@ class OpenAIServingResponses(OpenAIServing):
                 context=context,
                 lora_request=lora_request,
                 priority=request.priority,
+                data_parallel_rank=data_parallel_rank,
                 trace_headers=trace_headers,
                 reasoning_parser_kwargs=reasoning_parser_kwargs
                 if self.parser and self.parser.reasoning_parser_cls is not None
@@ -660,6 +662,7 @@ class OpenAIServingResponses(OpenAIServing):
         context: ConversationContext,
         lora_request: LoRARequest | None = None,
         priority: int = 0,
+        data_parallel_rank: int | None = None,
         trace_headers: Mapping[str, str] | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
     ):
@@ -685,6 +688,7 @@ class OpenAIServingResponses(OpenAIServing):
                 lora_request=lora_request,
                 trace_headers=trace_headers,
                 priority=priority,
+                data_parallel_rank=data_parallel_rank,
                 reasoning_parser_kwargs=reasoning_parser_kwargs,
             )
 

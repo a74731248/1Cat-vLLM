@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import AsyncExitStack
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
@@ -49,7 +49,7 @@ from vllm.entrypoints.openai.responses.serving import (
 from vllm.entrypoints.openai.responses.streaming_events import (
     StreamingState,
 )
-from vllm.inputs import tokens_input
+from vllm.inputs import TokensPrompt, tokens_input
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.sampling_params import SamplingParams
 
@@ -346,6 +346,77 @@ class TestValidateGeneratorInput:
         # Should return an ErrorResponse
         assert result is not None
         assert isinstance(result, ErrorResponse)
+
+
+@pytest.mark.asyncio
+async def test_create_responses_data_parallel_rank_extraction(monkeypatch):
+    """Ensure Responses API requests honor the router DP rank header."""
+
+    async def mock_generate(*args, **kwargs):
+        yield RequestOutput(
+            request_id="test-request",
+            prompt="test prompt",
+            prompt_token_ids=[1, 2, 3],
+            prompt_logprobs=None,
+            outputs=[
+                CompletionOutput(
+                    index=0,
+                    text="test response",
+                    token_ids=[4, 5, 6],
+                    cumulative_logprob=0.0,
+                    logprobs=None,
+                    finish_reason="stop",
+                    stop_reason=None,
+                )
+            ],
+            finished=True,
+        )
+
+    engine_client = MagicMock()
+    generate_calls = []
+    engine_client.errored = False
+
+    def capture_generate(*args, **kwargs):
+        generate_calls.append(kwargs)
+        return mock_generate(*args, **kwargs)
+
+    engine_client.generate = capture_generate
+    engine_client.get_supported_tasks = AsyncMock(return_value=["generate"])
+    engine_client.is_tracing_enabled = AsyncMock(return_value=False)
+    model_config = MagicMock()
+    model_config.max_model_len = 100
+    model_config.hf_config.model_type = "test"
+    model_config.get_diff_sampling_param.return_value = {}
+    engine_client.model_config = model_config
+    engine_client.input_processor = MagicMock()
+    engine_client.renderer = MagicMock()
+    engine_client.renderer.get_tokenizer.return_value = MagicMock()
+    render = MagicMock()
+    render.preprocess_chat = AsyncMock(
+        return_value=([MagicMock()], [TokensPrompt(prompt_token_ids=[1, 2, 3])])
+    )
+    models = MagicMock()
+    models.model_name.return_value = "test-model"
+
+    monkeypatch.setattr(envs, "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT", False)
+    serving = OpenAIServingResponses(
+        engine_client=engine_client,
+        models=models,
+        openai_serving_render=render,
+        request_logger=None,
+        chat_template=None,
+        chat_template_content_format="auto",
+    )
+
+    request = ResponsesRequest(model="test-model", input="what is 1+1?")
+    raw_request = MagicMock()
+    raw_request.headers = {"X-data-parallel-rank": "2"}
+    raw_request.state = MagicMock()
+
+    result = await serving.create_responses(request, raw_request)
+    assert result is not None
+
+    assert generate_calls[-1]["data_parallel_rank"] == 2
 
 
 @pytest.mark.asyncio
