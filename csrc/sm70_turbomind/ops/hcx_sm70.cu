@@ -959,15 +959,43 @@ __device__ __forceinline__ void fp8x8_to_half2x4_hcx(uint2 q, half2 out[4]) {
   }
 }
 
+// INT8 -> FP16 unpack of 8 bytes into 4 half2.
+//
+// USE_LOP3 selects the U6-1 "V2_F" single-instruction form: PTX lop3.b32 with
+// immLut 0xea computes (a & b) | c, i.e. exactly
+// (byte_perm(...) & kMask) | kExp8, so the result is bit-identical to the
+// two-instruction form (verified 0.0 ULP) while saving one ALU op per
+// unpack.  USE_LOP3 defaults to false so every pre-U6 caller keeps the
+// byte-for-byte baseline code path.
+template <bool USE_LOP3 = false>
 __device__ __forceinline__ void int8x8_to_half2x4_hcx(uint2 q, half2 out[4]) {
   constexpr unsigned kMask = 0x00ff00ffu;
   constexpr unsigned kExp8 = 0x48004800u;
   const half2 kNine = __float2half2_rn(9.0f);
   unsigned permuted[4];
-  permuted[0] = (__byte_perm(q.x, q.y, 0x0400) & kMask) | kExp8;
-  permuted[1] = (__byte_perm(q.x, q.y, 0x0501) & kMask) | kExp8;
-  permuted[2] = (__byte_perm(q.x, q.y, 0x0602) & kMask) | kExp8;
-  permuted[3] = (__byte_perm(q.x, q.y, 0x0703) & kMask) | kExp8;
+  if constexpr (USE_LOP3) {
+    const unsigned bp0 = __byte_perm(q.x, q.y, 0x0400);
+    const unsigned bp1 = __byte_perm(q.x, q.y, 0x0501);
+    const unsigned bp2 = __byte_perm(q.x, q.y, 0x0602);
+    const unsigned bp3 = __byte_perm(q.x, q.y, 0x0703);
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;"
+        : "=r"(permuted[0])
+        : "r"(bp0), "r"(kMask), "r"(kExp8));
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;"
+        : "=r"(permuted[1])
+        : "r"(bp1), "r"(kMask), "r"(kExp8));
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;"
+        : "=r"(permuted[2])
+        : "r"(bp2), "r"(kMask), "r"(kExp8));
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;"
+        : "=r"(permuted[3])
+        : "r"(bp3), "r"(kMask), "r"(kExp8));
+  } else {
+    permuted[0] = (__byte_perm(q.x, q.y, 0x0400) & kMask) | kExp8;
+    permuted[1] = (__byte_perm(q.x, q.y, 0x0501) & kMask) | kExp8;
+    permuted[2] = (__byte_perm(q.x, q.y, 0x0602) & kMask) | kExp8;
+    permuted[3] = (__byte_perm(q.x, q.y, 0x0703) & kMask) | kExp8;
+  }
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
     out[k] = __hsub2(*reinterpret_cast<const half2*>(&permuted[k]), kNine);
@@ -3935,9 +3963,17 @@ __global__ __launch_bounds__(512,
 //     m64 4-page 0x7f7f-sentinel rings (seq[1]), keeping M<=8 rings intact.
 // U4OPT (enabled for M_TILE > 16): chunked Stage-0 out_proj + batched
 // Stage-1b res loads.
-template <int M_TILE, int QPN8_MODE = 0, bool FP16_W = true, bool U4OPT = false>
+// U6OPT gates the U6-1 HCX v2 bundle (V2_A prefetch-before-ar-poll,
+// V2_C coalesced dpart_f4 transpose, V2_D1 Stage-2 iw_f preload, V2_F LOP3
+// int8 unpack, V2_G dead trailing Stage-0 barrier skip).  U6OPT=false is the
+// byte-for-byte U5-6 baseline.
+template <int M_TILE, int QPN8_MODE = 0, bool FP16_W = true, bool U4OPT = false,
+          bool U6OPT = false>
 __global__ __launch_bounds__(512, 1) void hcx_kernel_h2048_m_batch_1hop_w16(
     Args1Hop a) {
+  // V2_C only pays off once a full 64-row tile is in flight; at M_TILE=32 the
+  // extra transpose staging costs ~0.1 us.
+  constexpr bool kU6_C = U6OPT && (M_TILE >= 64);
   constexpr int HD_T = 2048;
   constexpr int KD_T = 8192;
   constexpr int NC_T = 64;
@@ -3972,7 +4008,14 @@ __global__ __launch_bounds__(512, 1) void hcx_kernel_h2048_m_batch_1hop_w16(
       __align__(16) uint16_t s_peer[3][M_TILE][32];
     } s1;
     struct {
-      __align__(16) float wd_red[2][2][4][8][RED_LD_S2];
+      union {
+        __align__(16) float wd_red[2][2][4][8][RED_LD_S2];
+        // V2_C: 16 KiB staging area for the coalesced dpart_f4 transpose.
+        // It aliases wd_red, which is dead once Stage 2 is over, so the
+        // shared-memory total stays at 44032 B and it can never collide
+        // with s_lora_row / s_inj_vec (which follow the union).
+        __align__(16) float4 s2t[1024];
+      };
       __align__(16) uint16_t s_lora_row[64];
       __align__(16) uint16_t s_inj_vec[64];
     } s2;
@@ -4039,9 +4082,9 @@ __global__ __launch_bounds__(512, 1) void hcx_kernel_h2048_m_batch_1hop_w16(
         for (int step = 0; step < 4; ++step) {
           half2 bw[8];
           if constexpr (QPN8_MODE == 1) {
-            int8x8_to_half2x4_hcx(make_uint2(o_code[step].x, o_code[step].y),
+            int8x8_to_half2x4_hcx<U6OPT>(make_uint2(o_code[step].x, o_code[step].y),
                                   bw + 0);
-            int8x8_to_half2x4_hcx(make_uint2(o_code[step].z, o_code[step].w),
+            int8x8_to_half2x4_hcx<U6OPT>(make_uint2(o_code[step].z, o_code[step].w),
                                   bw + 4);
           } else {
             fp8x8_to_half2x4_hcx(make_uint2(o_code[step].x, o_code[step].y),
@@ -4126,7 +4169,10 @@ __global__ __launch_bounds__(512, 1) void hcx_kernel_h2048_m_batch_1hop_w16(
               st_vol4(a.ar[p3] + off, av);
             }
           }
-          __syncthreads();
+          // V2_G: the trailing barrier of the very last row group is dead --
+          // o_part is not written again and s_xn is consumed only after the
+          // Stage-1b barrier.
+          if (!U6OPT || (rgj + 1 < num_rg)) __syncthreads();
         }
       }
     } else {
@@ -4149,9 +4195,9 @@ __global__ __launch_bounds__(512, 1) void hcx_kernel_h2048_m_batch_1hop_w16(
           }
           half2 bw[8];
           if constexpr (QPN8_MODE == 1) {
-            int8x8_to_half2x4_hcx(make_uint2(o_code[step].x, o_code[step].y),
+            int8x8_to_half2x4_hcx<U6OPT>(make_uint2(o_code[step].x, o_code[step].y),
                                   bw + 0);
-            int8x8_to_half2x4_hcx(make_uint2(o_code[step].z, o_code[step].w),
+            int8x8_to_half2x4_hcx<U6OPT>(make_uint2(o_code[step].z, o_code[step].w),
                                   bw + 4);
           } else {
             fp8x8_to_half2x4_hcx(make_uint2(o_code[step].x, o_code[step].y),
@@ -4258,6 +4304,26 @@ __global__ __launch_bounds__(512, 1) void hcx_kernel_h2048_m_batch_1hop_w16(
   for (int b = 0; b < 4; ++b) {
     nwv[b] = __ldg(a.nw + (a.nw_full ? b * HD_T + col : col));
   }
+  // V2_A: issue the res / inj prefetch BEFORE the ar NVLink polling loop so
+  // that the ~1 MiB of HBM reads overlap the peer-synchronisation spin.
+  // The values consumed below are unchanged, so the result is bit-exact.
+  constexpr int kRowsPerWarp = M_TILE / 16;
+  uint2 inj_buf[kRowsPerWarp];
+  half rv_pre[kRowsPerWarp][4];
+  if constexpr (U6OPT && U4OPT) {
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+      const int mr = warp + r * 16;
+      inj_buf[r] = (mr < M) ? __ldg(reinterpret_cast<const uint2*>(a.inj + mr * 4))
+                            : make_uint2(0u, 0u);
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        rv_pre[r][b] = (mr < M) ? ld_res_half(a.res + static_cast<size_t>(mr) * KD_T +
+                                             b * HD_T + col)
+                                : __float2half(0.f);
+      }
+    }
+  }
   uint4* const ar_rk_base = a.ar[rk] + ar_poff;
   const int n_ar4 = M * 4;
   if (warp < 15) {
@@ -4291,21 +4357,22 @@ __global__ __launch_bounds__(512, 1) void hcx_kernel_h2048_m_batch_1hop_w16(
     // rows is issued up front (all in flight together) and the per-row
     // block loads are batched before their first use; the inj scalars are
     // prefetched for the same reason.  The arithmetic is unchanged.
-    constexpr int kRowsPerWarp = M_TILE / 16;
-    uint2 inj_buf[kRowsPerWarp];
-    half rv_pre[kRowsPerWarp][4];
+    if constexpr (!U6OPT) {
+      // (V2_A moved this prefetch above the ar poll; the baseline keeps it
+      // here.)
 #pragma unroll
-    for (int r = 0; r < kRowsPerWarp; ++r) {
-      const int mr = warp + r * 16;
-      inj_buf[r] = (mr < M)
-                       ? __ldg(reinterpret_cast<const uint2*>(a.inj + mr * 4))
-                       : make_uint2(0u, 0u);
+      for (int r = 0; r < kRowsPerWarp; ++r) {
+        const int mr = warp + r * 16;
+        inj_buf[r] = (mr < M)
+                         ? __ldg(reinterpret_cast<const uint2*>(a.inj + mr * 4))
+                         : make_uint2(0u, 0u);
 #pragma unroll
-      for (int b = 0; b < 4; ++b) {
-        rv_pre[r][b] =
-            (mr < M) ? ld_res_half(a.res + static_cast<size_t>(mr) * KD_T +
-                                   b * HD_T + col)
-                     : __float2half(0.f);
+        for (int b = 0; b < 4; ++b) {
+          rv_pre[r][b] =
+              (mr < M) ? ld_res_half(a.res + static_cast<size_t>(mr) * KD_T +
+                                     b * HD_T + col)
+                       : __float2half(0.f);
+        }
       }
     }
 #pragma unroll
@@ -4485,6 +4552,18 @@ __global__ __launch_bounds__(512, 1) void hcx_kernel_h2048_m_batch_1hop_w16(
 
   float4* const dpart_f4 = reinterpret_cast<float4*>(a.dpart);
   float* const dpart_inj = a.dpart + 64 * 64 * 64;
+  const half* const inj_w_base = FP16_W ? a.wd_sc : (a.wd_sc + 16384);
+  float iw_f[4];
+  if constexpr (U6OPT) {
+    // V2_D1: preload the inj scale vector before the Stage-2 pair loop so
+    // that the four global loads overlap the MMA work instead of stalling
+    // after it.
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      iw_f[b] = __half2float(
+          __ldg(inj_w_base + static_cast<size_t>(i * 4 + b) * 32 + lane));
+    }
+  }
   const int num_rg = (M + 7) >> 3;
   const int num_pairs = (num_rg + 1) >> 1;
   const int tile_d = dw >> 2;
@@ -4517,8 +4596,8 @@ __global__ __launch_bounds__(512, 1) void hcx_kernel_h2048_m_batch_1hop_w16(
           const uint4 x1 =
               *reinterpret_cast<const uint4*>(&s_xn[r_glob][k + 8]);
           half2 bw[8];
-          int8x8_to_half2x4_hcx(make_uint2(wreg[s].x, wreg[s].y), bw + 0);
-          int8x8_to_half2x4_hcx(make_uint2(wreg[s].z, wreg[s].w), bw + 4);
+          int8x8_to_half2x4_hcx<U6OPT>(make_uint2(wreg[s].x, wreg[s].y), bw + 0);
+          int8x8_to_half2x4_hcx<U6OPT>(make_uint2(wreg[s].z, wreg[s].w), bw + 4);
           const unsigned* const B = reinterpret_cast<const unsigned*>(bw);
           mma(acc, x0.x, x0.y, B[0], B[1]);
           mma(acc, x0.z, x0.w, B[2], B[3]);
@@ -4569,7 +4648,11 @@ __global__ __launch_bounds__(512, 1) void hcx_kernel_h2048_m_batch_1hop_w16(
             &sh.s2.wd_red[half_id][td][2][dw][c_base]);
         const float4 v3 = *reinterpret_cast<const float4*>(
             &sh.s2.wd_red[half_id][td][3][dw][c_base]);
-        dpart_f4[(m_out * 16 + lane) * NC_T + i] = make_float4(
+        // V2_C: 256 B contiguous per warp instead of 16 x 16 B at 1 KiB
+        // stride (the layout is a pure transpose of the baseline one, so
+        // the values are bit-identical).
+        dpart_f4[kU6_C ? ((m_out * NC_T + i) * 16 + lane)
+                       : ((m_out * 16 + lane) * NC_T + i)] = make_float4(
             (v0.x + v1.x) + (v2.x + v3.x), (v0.y + v1.y) + (v2.y + v3.y),
             (v0.z + v1.z) + (v2.z + v3.z), (v0.w + v1.w) + (v2.w + v3.w));
       }
@@ -4577,12 +4660,12 @@ __global__ __launch_bounds__(512, 1) void hcx_kernel_h2048_m_batch_1hop_w16(
     if (pair + 1 < num_pairs) __syncthreads();
   }
 
-  const half* const inj_w_base = FP16_W ? a.wd_sc : (a.wd_sc + 16384);
-  float iw_f[4];
+  if constexpr (!U6OPT) {
 #pragma unroll
-  for (int b = 0; b < 4; ++b) {
-    iw_f[b] = __half2float(
-        __ldg(inj_w_base + static_cast<size_t>(i * 4 + b) * 32 + lane));
+    for (int b = 0; b < 4; ++b) {
+      iw_f[b] = __half2float(
+          __ldg(inj_w_base + static_cast<size_t>(i * 4 + b) * 32 + lane));
+    }
   }
   for (int m_row = warp; m_row < M; m_row += 16) {
     float acc_i = 0.f;
@@ -4609,8 +4692,32 @@ __global__ __launch_bounds__(512, 1) void hcx_kernel_h2048_m_batch_1hop_w16(
   uint4* const lora_p3 = a.lora[p3] + lora_poff;
 
   if (i < M) {
-    const float4 f0 = __ldcg(dpart_f4 + (i * 16 + warp) * NC_T + lane);
-    const float4 f1 = __ldcg(dpart_f4 + (i * 16 + warp) * NC_T + 32 + lane);
+    float4 f0, f1;
+    if constexpr (kU6_C) {
+      // V2_C: in the transposed layout row `i` is [group][elem]; the reader
+      // needs (elem = lane, group = warp).  All 16 warps stage the whole
+      // row through SMEM with fully coalesced 512 B loads and then read
+      // their own group back with a conflict-free stride.
+      // __ldcg is MANDATORY: the producer is a different CTA, so a cached
+      // (L1) line could still hold the pre-transpose contents.
+      const float4* const src =
+          dpart_f4 + (static_cast<size_t>(i) * NC_T) * 16;
+      float4* const st = sh.s2.s2t;
+      const uint4 l0 = __ldcg(
+          reinterpret_cast<const uint4*>(src + 64 * warp + lane));
+      const uint4 l1 = __ldcg(
+          reinterpret_cast<const uint4*>(src + 64 * warp + 32 + lane));
+      const float4 v0 = *reinterpret_cast<const float4*>(&l0);
+      const float4 v1 = *reinterpret_cast<const float4*>(&l1);
+      st[(lane & 15) * 64 + 4 * warp + (lane >> 4)] = v0;
+      st[((32 + lane) & 15) * 64 + 4 * warp + ((32 + lane) >> 4)] = v1;
+      __syncthreads();
+      f0 = st[warp * 64 + lane];
+      f1 = st[warp * 64 + 32 + lane];
+    } else {
+      f0 = __ldcg(dpart_f4 + (i * 16 + warp) * NC_T + lane);
+      f1 = __ldcg(dpart_f4 + (i * 16 + warp) * NC_T + 32 + lane);
+    }
     float s0 = f0.x + f1.x;
     float s1 = f0.y + f1.y;
     float s2_v = f0.z + f1.z;
@@ -4782,8 +4889,8 @@ __global__ __launch_bounds__(512, 1) void hcx_kernel_h2048_m_batch_1hop_w16(
           const uint4 x1 =
               *reinterpret_cast<const uint4*>(&sh.s3.ls[r_sub][k + 8]);
           half2 bw[8];
-          int8x8_to_half2x4_hcx(make_uint2(wreg[s].x, wreg[s].y), bw + 0);
-          int8x8_to_half2x4_hcx(make_uint2(wreg[s].z, wreg[s].w), bw + 4);
+          int8x8_to_half2x4_hcx<U6OPT>(make_uint2(wreg[s].x, wreg[s].y), bw + 0);
+          int8x8_to_half2x4_hcx<U6OPT>(make_uint2(wreg[s].z, wreg[s].w), bw + 4);
           const unsigned* const B = reinterpret_cast<const unsigned*>(bw);
           mma(acc, x0.x, x0.y, B[0], B[1]);
           mma(acc, x0.z, x0.w, B[2], B[3]);
@@ -5787,6 +5894,7 @@ void sm70_hcx_h2048_1hop_out(
   do {                                                                   \
     if (fp16_weights) {                                                  \
       hcx::hcx_kernel_h2048_m_batch_1hop_w16<MTILE, MODE, true,          \
+                                             ((MTILE) > 16),             \
                                              ((MTILE) > 16)>             \
           <<<64, 512, 0, st>>>(a);                                       \
     } else {                                                             \
