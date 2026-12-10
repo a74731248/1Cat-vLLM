@@ -3416,6 +3416,251 @@ __global__ void __launch_bounds__(256, 3) dflash2_conv_prepare_wmma_sm70_kernel(
   }
 }
 
+// ---------------------------------------------------------------------------
+// U6-2c: SM70 multi-batch (9 <= M <= 64) conv_prepare, 256-wide K chunk with a
+// double-buffered SMEM staging stage and an early prefetch of the epilogue's
+// global reads.
+//
+// The U5-6 baseline (dflash2_conv_prepare_wmma_sm70_kernel) walks the K axis
+// in 128-wide chunks: 16 serialized rounds, each of which pays the full HBM
+// latency of the next chunk because the prefetch is issued and consumed inside
+// the same iteration.  This variant
+//   * stages 256 K elements per round (8 rounds instead of 16),
+//   * keeps the weight tile in a double-buffered SMEM stage so the next
+//     chunk's global loads overlap the current chunk's MMAs, and
+//   * prefetches the four epilogue reads (input[gm], input[gm-1], base_s0,
+//     base_s0[h]) at kernel entry, where they do not depend on the
+//     coefficients, so their latency overlaps the whole K loop.
+//
+// The warp -> K-block mapping is unchanged (warp w owns the 16-wide K blocks
+// {w, w+8, w+16, ...}), so every fp32 partial sum is accumulated in exactly
+// the baseline order: the result is bit-identical (0 ULP) to the baseline
+// kernel.
+// ---------------------------------------------------------------------------
+template <bool HasOutScale>
+__global__ void __launch_bounds__(256, 1)
+dflash2_conv_prepare_wmma_u6_sm70_kernel(
+    half* __restrict__ conv_out, half* __restrict__ coeff_side1,
+    const half* __restrict__ input, const half* __restrict__ weight,
+    const half* __restrict__ base_s0, int m, int h, int num_groups,
+    int block_size, int block_mask, half out_scale_h) {
+  constexpr int kChunkK = 256;             // K elements staged per round
+  constexpr int kLd = kChunkK + 8;          // halves per staged row (16B aligned)
+  constexpr int kPasses = kChunkK / 128;    // 16B chunks per thread per matrix
+  constexpr int kBuf = 2;                   // double-buffered staging
+  // Each warp owns the 16-wide K blocks {w, w+8, w+16, ...} of the chunk, i.e.
+  // exactly the block sequence the baseline kernel gives it, so the fp32
+  // accumulation order (and therefore the result) is bit-identical.
+  constexpr int kSteps = kChunkK / 128;     // 16-wide K blocks per warp per round
+  constexpr size_t kLoopBytes = kBuf * (16 * kLd + 16 * kLd) * sizeof(half);
+  constexpr size_t kEpiBytes = 8 * 256 * sizeof(float);  // 8192 B
+  alignas(16) __shared__ unsigned char
+      raw_smem[kLoopBytes > kEpiBytes ? kLoopBytes : kEpiBytes];
+  __shared__ __align__(16) half s_coeff[16][2][2][4];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int m_base = static_cast<int>(blockIdx.x) * 16;
+  const int block_g = static_cast<int>(blockIdx.y);  // 4 groups per CTA
+
+  half* const s_a = reinterpret_cast<half*>(raw_smem);
+  half* const s_b = s_a + kBuf * 16 * kLd;
+
+  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> acc;
+  nvcuda::wmma::fill_fragment(acc, 0.0f);
+
+  const int ld_r = tid >> 4;   // 0..15
+  const int ld_c8 = tid & 15;  // 0..15 (16 * 8 = 128 halves)
+  const int w_row = (ld_r >> 2) * num_groups + block_g * 4 + (ld_r & 3);
+
+  uint4 av[kPasses], bv[kPasses];
+  auto load_chunk = [&](int kb) {
+#pragma unroll
+    for (int p = 0; p < kPasses; ++p) {
+      av[p] = make_uint4(0, 0, 0, 0);
+      const int gm_ld = m_base + ld_r;
+      if (gm_ld < m) {
+        av[p] = __ldg(reinterpret_cast<const uint4*>(
+            input + static_cast<size_t>(gm_ld) * h + kb + p * 128 + ld_c8 * 8));
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < kPasses; ++p) {
+      const uint4* const wsrc = reinterpret_cast<const uint4*>(
+          weight + static_cast<size_t>(w_row) * h + kb + p * 128 + ld_c8 * 8);
+      bv[p] = __ldcs(wsrc);
+    }
+  };
+  auto store_chunk = [&](int buf) {
+#pragma unroll
+    for (int p = 0; p < kPasses; ++p) {
+      *reinterpret_cast<uint4*>(s_a + buf * 16 * kLd + ld_r * kLd + p * 128 +
+                                ld_c8 * 8) = av[p];
+    }
+#pragma unroll
+    for (int p = 0; p < kPasses; ++p) {
+      *reinterpret_cast<uint4*>(s_b + buf * 16 * kLd + ld_r * kLd + p * 128 +
+                                ld_c8 * 8) = bv[p];
+    }
+  };
+
+  // Early prefetch of the epilogue's global reads: they do not depend on the
+  // coefficients, so their latency overlaps the whole K loop.
+  uint4 exv0, exv1, ebv0, ebv1;
+  {
+    const int e_r = tid >> 3;
+    const int e_vec = tid & 7;
+    const int e_col = block_g * 64 + e_vec * 8;
+    const int e_gm = m_base + e_r;
+    const int e_gmp = (e_gm > 0) ? (e_gm - 1) : 0;
+    const bool live = (e_gm < m);
+    exv0 = live ? __ldg(reinterpret_cast<const uint4*>(
+                      input + static_cast<int64_t>(e_gm) * h + e_col))
+                 : make_uint4(0, 0, 0, 0);
+    exv1 = live ? __ldg(reinterpret_cast<const uint4*>(
+                      input + static_cast<int64_t>(e_gmp) * h + e_col))
+                 : make_uint4(0, 0, 0, 0);
+    ebv0 = __ldg(reinterpret_cast<const uint4*>(base_s0 + e_col));
+    ebv1 = __ldg(reinterpret_cast<const uint4*>(
+        base_s0 + static_cast<int64_t>(h) + e_col));
+  }
+
+  const int nchunks = h / kChunkK;
+  load_chunk(0);
+  store_chunk(0);
+  __syncthreads();
+  int buf = 0;
+  for (int chunk = 0; chunk < nchunks; ++chunk) {
+    // Issue the next chunk's global loads before the MMA work so that the
+    // HBM latency overlaps the current chunk's MMAs.
+    uint4 av_n[kPasses], bv_n[kPasses];
+    if (chunk + 1 < nchunks) {
+      const int kb_next = (chunk + 1) * kChunkK;
+#pragma unroll
+      for (int p = 0; p < kPasses; ++p) {
+        av_n[p] = make_uint4(0, 0, 0, 0);
+        const int gm_ld = m_base + ld_r;
+        if (gm_ld < m) {
+          av_n[p] = __ldg(reinterpret_cast<const uint4*>(
+              input + static_cast<size_t>(gm_ld) * h + kb_next + p * 128 +
+              ld_c8 * 8));
+        }
+      }
+#pragma unroll
+      for (int p = 0; p < kPasses; ++p) {
+        const uint4* const wsrc = reinterpret_cast<const uint4*>(
+            weight + static_cast<size_t>(w_row) * h + kb_next + p * 128 +
+            ld_c8 * 8);
+        bv_n[p] = __ldcs(wsrc);
+      }
+    }
+    nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, half,
+                           nvcuda::wmma::col_major>
+        fb;
+#pragma unroll
+    for (int st = 0; st < kSteps; ++st) {
+      const int koff = warp * 16 + st * 128;
+      nvcuda::wmma::load_matrix_sync(fb, s_b + buf * 16 * kLd + koff, kLd);
+      nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half,
+                             nvcuda::wmma::row_major>
+          fa;
+      nvcuda::wmma::load_matrix_sync(fa, s_a + buf * 16 * kLd + koff, kLd);
+      nvcuda::wmma::mma_sync(acc, fa, fb, acc);
+    }
+    if (chunk + 1 < nchunks) {
+      __syncthreads();
+#pragma unroll
+      for (int p = 0; p < kPasses; ++p) av[p] = av_n[p];
+#pragma unroll
+      for (int p = 0; p < kPasses; ++p) bv[p] = bv_n[p];
+      store_chunk(buf ^ 1);
+      __syncthreads();
+      buf ^= 1;
+    }
+  }
+
+  float* const s_part = reinterpret_cast<float*>(raw_smem);
+  nvcuda::wmma::store_matrix_sync(s_part + warp * 256, acc, 16,
+                                  nvcuda::wmma::mem_row_major);
+  __syncthreads();
+  {
+    const int r = tid >> 4;
+    const int c = tid & 15;
+    float sum = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) sum += s_part[w * 256 + tid];
+    s_coeff[r][c >> 3][(c >> 2) & 1][c & 3] = __float2half_rn(sum);
+  }
+  __syncthreads();
+
+  if (tid < 128) {
+    const int r = tid >> 3;  // 0..15
+    const int gm = m_base + r;
+    if (gm < m) {
+      const int vec = tid & 7;       // 0..7 (8 uint4s = 64 halves)
+      const int g_local = vec >> 1;  // 0..3
+      const int col = block_g * 64 + vec * 8;
+      const int pos =
+          (block_mask >= 0) ? (gm & block_mask) : (gm % block_size);
+      const uint4 xv0 = exv0;
+      const uint4 bv0 = ebv0;
+      const half2 d0 = __half2half2(s_coeff[r][0][0][g_local]);
+
+      half2 acc0 = __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv0.x), d0),
+                           *reinterpret_cast<const half2*>(&xv0.x));
+      half2 acc1 = __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv0.y), d0),
+                           *reinterpret_cast<const half2*>(&xv0.y));
+      half2 acc2 = __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv0.z), d0),
+                           *reinterpret_cast<const half2*>(&xv0.z));
+      half2 acc3 = __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv0.w), d0),
+                           *reinterpret_cast<const half2*>(&xv0.w));
+
+      if (pos >= 1) {
+        const uint4 xv1 = exv1;
+        const uint4 bv1 = ebv1;
+        const half2 d1 = __half2half2(s_coeff[r][0][1][g_local]);
+        acc0 = __hadd2(
+            acc0, __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv1.x), d1),
+                          *reinterpret_cast<const half2*>(&xv1.x)));
+        acc1 = __hadd2(
+            acc1, __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv1.y), d1),
+                          *reinterpret_cast<const half2*>(&xv1.y)));
+        acc2 = __hadd2(
+            acc2, __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv1.z), d1),
+                          *reinterpret_cast<const half2*>(&xv1.z)));
+        acc3 = __hadd2(
+            acc3, __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv1.w), d1),
+                          *reinterpret_cast<const half2*>(&xv1.w)));
+      }
+      if constexpr (HasOutScale) {
+        const half2 os = __half2half2(out_scale_h);
+        acc0 = __hmul2(acc0, os);
+        acc1 = __hmul2(acc1, os);
+        acc2 = __hmul2(acc2, os);
+        acc3 = __hmul2(acc3, os);
+      }
+      uint4 out_u4;
+      out_u4.x = *reinterpret_cast<uint32_t*>(&acc0);
+      out_u4.y = *reinterpret_cast<uint32_t*>(&acc1);
+      out_u4.z = *reinterpret_cast<uint32_t*>(&acc2);
+      out_u4.w = *reinterpret_cast<uint32_t*>(&acc3);
+      *reinterpret_cast<uint4*>(conv_out + static_cast<int64_t>(gm) * h + col) =
+          out_u4;
+    }
+  } else if (tid < 160) {
+    const int s1_tid = tid - 128;  // 0..31
+    const int r = s1_tid >> 1;
+    const int gm = m_base + r;
+    if (gm < m) {
+      const int tap = s1_tid & 1;
+      half* dst = coeff_side1 +
+                  static_cast<int64_t>(gm * 2 + tap) * num_groups + block_g * 4;
+      *reinterpret_cast<uint2*>(dst) =
+          *reinterpret_cast<const uint2*>(&s_coeff[r][1][tap][0]);
+    }
+  }
+}
+
 void sm70_dflash2_conv_prepare_dispatch_out(
     torch::Tensor conv_out, torch::Tensor coeff_side1, torch::Tensor input,
     torch::Tensor packed_perm, torch::Tensor weight, torch::Tensor base_s0,
@@ -3514,7 +3759,29 @@ void sm70_dflash2_conv_prepare_dispatch_out(
     const int bs = static_cast<int>(block_size);
     const int bmask = ((bs & (bs - 1)) == 0) ? (bs - 1) : -1;
     const dim3 grid((m + 15) / 16, static_cast<int>(num_groups / 4));
-    if (has_out) {
+    // 256-wide K chunk + double-buffered staging + early epilogue prefetch
+    // (0.0 ULP bit-exact when h % 256 == 0).
+    if (h % 256 == 0) {
+      if (has_out) {
+        dflash2_conv_prepare_wmma_u6_sm70_kernel<true>
+            <<<grid, 256, 0, stream>>>(
+                reinterpret_cast<half*>(conv_out.data_ptr()),
+                reinterpret_cast<half*>(coeff_side1.data_ptr()),
+                reinterpret_cast<const half*>(input.data_ptr()),
+                reinterpret_cast<const half*>(weight.data_ptr()),
+                reinterpret_cast<const half*>(base_s0.data_ptr()), m, h,
+                static_cast<int>(num_groups), bs, bmask, out_sc_h);
+      } else {
+        dflash2_conv_prepare_wmma_u6_sm70_kernel<false>
+            <<<grid, 256, 0, stream>>>(
+                reinterpret_cast<half*>(conv_out.data_ptr()),
+                reinterpret_cast<half*>(coeff_side1.data_ptr()),
+                reinterpret_cast<const half*>(input.data_ptr()),
+                reinterpret_cast<const half*>(weight.data_ptr()),
+                reinterpret_cast<const half*>(base_s0.data_ptr()), m, h,
+                static_cast<int>(num_groups), bs, bmask, out_sc_h);
+      }
+    } else if (has_out) {
       dflash2_conv_prepare_wmma_sm70_kernel<true><<<grid, 256, 0, stream>>>(
           reinterpret_cast<half*>(conv_out.data_ptr()),
           reinterpret_cast<half*>(coeff_side1.data_ptr()),
